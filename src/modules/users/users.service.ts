@@ -16,9 +16,6 @@ export class UsersService {
         private readonly configService: ConfigService, // <--- ADDED INJECTION
     ) { }
 
-    // =========================================================
-    // HELPER: Auto-Refresh Google Token (THE FIX)
-    // =========================================================
     private async refreshGoogleToken(userId: string, refreshToken: string) {
         this.logger.log(`Attempting to refresh token for user ${userId}...`);
 
@@ -175,6 +172,41 @@ export class UsersService {
             // E. Final failure
             this.logger.error(`Failed to fetch calendar: ${error.message}`);
             throw new Error('Google Token Expired. Please login with Google again.');
+        }
+    }
+
+    async syncCalendarEvents(userId: string) {
+        try {
+            const response = await this.fetchCalendarEvents(userId);
+            const events = response.data;
+
+            if (!events || events.length === 0) {
+                return;
+            }
+
+            const upsertData = events.map((e: any) => ({
+                user_id: userId,
+                google_event_id: e.id,
+                summary: e.summary,
+                start_time: e.startTime,
+                end_time: e.endTime,
+                meet_link: e.meetLink,
+                status: e.status,
+                updated_at: new Date(),
+            }));
+
+            const { error } = await this.supabase
+                .from('calendar_events')
+                .upsert(upsertData, { onConflict: 'user_id,google_event_id' });
+
+            if (error) {
+                this.logger.error(`Failed to sync events for user ${userId}: ${error.message}`);
+            } else {
+                this.logger.log(`Synced ${events.length} events for user ${userId}`);
+            }
+
+        } catch (error) {
+            this.logger.warn(`Sync failed for user ${userId}: ${error.message}`);
         }
     }
 

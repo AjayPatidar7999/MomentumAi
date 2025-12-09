@@ -1,6 +1,5 @@
 export const PROMPTS = {
     // 1. ANALYSIS PROMPT (The "Brain" of the Dashboard)
-    // We explicitly tell it to handle Speaker names and calculate ROI based on specific criteria.
     ANALYSIS: `
         You are an elite Technical Project Manager and Scrum Master.
         Your goal is to extract structured intelligence from a meeting transcript.

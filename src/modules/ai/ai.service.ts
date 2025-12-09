@@ -44,7 +44,7 @@ export class AiService {
                     { role: 'system', content: PROMPTS.ANALYSIS },
                     { role: 'user', content: `Analyze this transcript:\n\n${text.substring(0, 30000)}` }
                 ],
-                model: 'gpt-4o-mini', 
+                model: 'gpt-4o-mini',
                 response_format: { type: 'json_object' },
             });
 
@@ -59,11 +59,9 @@ export class AiService {
         }
     }
 
-    // --- 2. CHAT BOT (Fixed: Handles JSON & String) ---
     async chatWithMeeting(transcript: string | any, question: string) {
         if (!transcript) return "No transcript available.";
-        
-        // 👇 CRITICAL FIX: Convert JSON to String BEFORE sending to Prompt
+
         const text = this.formatTranscript(transcript);
 
         try {
@@ -81,11 +79,10 @@ export class AiService {
         }
     }
 
-    // --- 3. JIRA DRAFTER (Prepared for later today) ---
+    // --- 3. JIRA DRAFTER ---
     async draftJiraTicket(transcript: string | any, taskContext: string) {
         const text = this.formatTranscript(transcript);
 
-        // We use a temporary prompt here directly to avoid breaking if prompts.ts isn't updated yet
         const draftPrompt = `
             You are a Technical Project Manager. 
             Draft a Jira Ticket based on: "${taskContext}".
@@ -99,7 +96,7 @@ export class AiService {
                 model: 'gpt-4o-mini',
                 response_format: { type: 'json_object' },
             });
-            
+
             const content = completion.choices[0].message.content;
             return content ? JSON.parse(content) : { summary: "Error", description: taskContext };
         } catch (error) {
@@ -108,12 +105,9 @@ export class AiService {
         }
     }
 
-    // --- HELPER: Format JSON to String ---
     private formatTranscript(transcript: any): string {
-        // 1. If it's already a string, return it
         if (typeof transcript === 'string') return transcript;
-        
-        // 2. If it's an Array (Recall JSON), format nicely
+
         if (Array.isArray(transcript)) {
             return transcript.map((t: any) => {
                 const speaker = t.speaker || "Speaker";
@@ -121,8 +115,7 @@ export class AiService {
                 return `[${speaker}]: ${text}`;
             }).join('\n');
         }
-        
-        // 3. Fallback: stringify whatever object it is
+
         return JSON.stringify(transcript);
     }
 
