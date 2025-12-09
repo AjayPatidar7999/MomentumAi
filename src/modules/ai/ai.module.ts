@@ -10,8 +10,8 @@ import { MeetingsModule } from '../../meetings/meetings.module'; // <--- Import 
     ConfigModule,
     forwardRef(() => MeetingsModule) // Use forwardRef to avoid circular dependency
   ],
-  controllers: [AiController], // <--- Add Controller
+  controllers: [AiController],
   providers: [AiService],
   exports: [AiService],
 })
-export class AiModule {}
+export class AiModule { }

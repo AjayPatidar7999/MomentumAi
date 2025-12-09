@@ -48,18 +48,13 @@ export class TranscriptionProcessor {
             // 1. Fetch Raw Transcript from Recall
             const transcriptData = await this.recallService.getTranscriptFromId(transcriptId);
 
-            // Recall returns a JSON. We need to extract the text for the AI.
-            // Logic to flatten the JSON into a single string:
             let fullText = "";
             if (Array.isArray(transcriptData)) {
-                // If it's a list of words/segments
                 fullText = transcriptData.map((t: any) => t.text || t.words?.map((w: any) => w.text).join(' ')).join(' ');
             } else if (typeof transcriptData === 'object') {
-                // Fallback for different Recall structures
                 fullText = JSON.stringify(transcriptData);
             }
 
-            // 2. Find the Meeting in DB
             const { data: meeting, error: meetingError } = await this.supabase
                 .from('meetings')
                 .select('id')
@@ -71,7 +66,6 @@ export class TranscriptionProcessor {
                 return;
             }
 
-            // 3. Save Raw Transcript to 'transcripts' table
             const { data: existingTranscripts } = await this.supabase
                 .from('transcripts')
                 .select('id')
@@ -92,15 +86,10 @@ export class TranscriptionProcessor {
                     });
             }
 
-            // =========================================================
-            // 4. TRIGGER AI ANALYSIS (The Brain) - THIS WAS MISSING
-            // =========================================================
             this.logger.log(`🧠 Sending transcript to AI for analysis...`);
 
-            // Call the AI Service
             const aiResult = await this.aiService.analyzeTranscript(fullText);
 
-            // 5. Update Meeting with AI Insights
             const { error: updateError } = await this.supabase
                 .from('meetings')
                 .update({
