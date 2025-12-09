@@ -29,7 +29,9 @@ export class RecallService {
                                 mode: 'prioritize_accuracy'
                             }
                         }
-                    }
+                    },
+                    // video: { enabled: true },
+                    // audio: { enabled: true }
                 }
             });
             return response.data;

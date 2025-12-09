@@ -1,5 +1,7 @@
-import { Injectable, Inject, Logger, HttpStatus } from '@nestjs/common';
-import { SupabaseClient } from '@supabase/supabase-js';
+import { Injectable, Inject, Logger, HttpStatus, BadRequestException } from '@nestjs/common';
+import { SupabaseClient, Provider } from '@supabase/supabase-js';
+import axios from 'axios';
+import { ConfigService } from '@nestjs/config'; // <--- ADDED
 import { CreateUserDto } from './dto/create-user.dto';
 import { UserResponseDto } from './dto/user-response.dto';
 import { ApiResponse } from '../../common/dto/api-response.dto';
@@ -11,12 +13,54 @@ export class UsersService {
 
     constructor(
         @Inject('SUPABASE_ADMIN_CLIENT') private readonly supabase: SupabaseClient,
+        private readonly configService: ConfigService, // <--- ADDED INJECTION
     ) { }
 
+    // =========================================================
+    // HELPER: Auto-Refresh Google Token (THE FIX)
+    // =========================================================
+    private async refreshGoogleToken(userId: string, refreshToken: string) {
+        this.logger.log(`Attempting to refresh token for user ${userId}...`);
+
+        const clientId = this.configService.get<string>('ClientID');
+        const clientSecret = this.configService.get<string>('Clientsecret');
+        const tokenUrl = 'https://oauth2.googleapis.com/token';
+
+        try {
+            const response = await axios.post(tokenUrl, {
+                client_id: clientId,
+                client_secret: clientSecret,
+                refresh_token: refreshToken,
+                grant_type: 'refresh_token',
+            });
+
+            const newAccessToken = response.data.access_token;
+
+            // Update the new Access Token in the database
+            const { error: dbError } = await this.supabase
+                .from('users')
+                .update({ google_access_token: newAccessToken })
+                .eq('id', userId);
+
+            if (dbError) {
+                throw new Error(`DB Update Failed: ${dbError.message}`);
+            }
+
+            this.logger.log(`✅ Token successfully refreshed and saved for user ${userId}`);
+            return newAccessToken;
+
+        } catch (error) {
+            this.logger.error(`❌ Failed to refresh token for user ${userId}. Clearing tokens.`);
+            // Clear the tokens in DB so scheduler stops trying and user has to re-login
+            await this.supabase.from('users').update({ google_access_token: null, google_refresh_token: null }).eq('id', userId);
+            throw new Error('Google Token Refresh Failed. User must re-login.');
+        }
+    }
+
+    // 1. Create User (Email/Password)
     async create(createUserDto: CreateUserDto): Promise<ApiResponse<UserResponseDto>> {
         const { email, password, name } = createUserDto;
 
-        // 1. Create user in Supabase Auth
         const { data: authData, error: authError } = await this.supabase.auth.admin.createUser({
             email,
             password,
@@ -29,7 +73,6 @@ export class UsersService {
             throw new Error(authError.message);
         }
 
-        // 2. Create user profile in 'users' table
         const { data: profileData, error: profileError } = await this.supabase
             .from('users')
             .insert({
@@ -41,53 +84,111 @@ export class UsersService {
             .single();
 
         if (profileError) {
-            this.logger.error(`Failed to create user profile: ${profileError.message}`);
-            // Rollback auth user creation if profile fails? (Ideally yes, but keeping it simple for now)
-            throw new Error(profileError.message);
+            this.logger.warn(`Profile creation might have been handled by trigger: ${profileError.message}`);
         }
 
         return new ApiResponse(HttpStatus.CREATED, MESSAGES.USER_CREATED, profileData as UserResponseDto);
     }
 
-    async findAll(): Promise<ApiResponse<UserResponseDto[]>> {
-        const { data, error } = await this.supabase
-            .from('users')
-            .select('*');
+    // 4. Login (Email/Password)
+    async login(email: string, password: string): Promise<ApiResponse<any>> {
+        const { data, error } = await this.supabase.auth.signInWithPassword({ email, password });
+        if (error) throw new BadRequestException(error.message);
+        return new ApiResponse(HttpStatus.OK, MESSAGES.USER_LOGGED_IN, data);
+    }
 
-        if (error) {
-            this.logger.error(`Failed to fetch users: ${error.message}`);
-            throw new Error(error.message);
+    // 5. Generate OAuth URL (Google/GitHub)
+    async getOAuthLoginUrl(provider: Provider, redirectTo?: string): Promise<ApiResponse<{ url: string }>> {
+        const options: any = { redirectTo: redirectTo, skipBrowserRedirect: true, };
+        if (provider === 'google') {
+            options.scopes = 'https://www.googleapis.com/auth/calendar.readonly';
+            options.queryParams = { access_type: 'offline', prompt: 'consent' };
+        }
+        const { data, error } = await this.supabase.auth.signInWithOAuth({ provider: provider, options: options });
+        if (error) throw new Error(error.message);
+        return new ApiResponse(HttpStatus.OK, `Login URL for ${provider} generated`, { url: data.url });
+    }
+
+    // 6. Save Google Calendar Token
+    async saveGoogleToken(userId: string, accessToken: string, refreshToken?: string) {
+        const updateData: any = { google_access_token: accessToken };
+        if (refreshToken) updateData.google_refresh_token = refreshToken;
+
+        const { error } = await this.supabase.from('users').update(updateData).eq('id', userId);
+        if (error) throw new Error(error.message);
+        return new ApiResponse(HttpStatus.OK, 'Google token saved successfully', null);
+    }
+
+    // 7. Fetch Google Calendar Events (Updated to use Refresh)
+    async fetchCalendarEvents(userId: string, attemptCount: number = 0) {
+        // A. Get Tokens from DB
+        const { data: user } = await this.supabase
+            .from('users')
+            .select('google_access_token, google_refresh_token')
+            .eq('id', userId)
+            .single();
+
+        if (!user?.google_access_token) {
+            throw new Error('Google Calendar not connected (Token missing). Please login again.');
         }
 
+        let currentToken = user.google_access_token;
+
+        try {
+            // B. Try to call Google API
+            const response = await axios.get('https://www.googleapis.com/calendar/v3/calendars/primary/events', {
+                headers: { Authorization: `Bearer ${currentToken}` },
+                params: {
+                    timeMin: new Date().toISOString(),
+                    maxResults: 15,
+                    singleEvents: true,
+                    orderBy: 'startTime',
+                },
+            });
+
+            // C. Success
+            const meetEvents = response.data.items
+                .filter((e: any) => e.hangoutLink)
+                .map((e: any) => ({
+                    id: e.id,
+                    summary: e.summary,
+                    startTime: e.start.dateTime,
+                    endTime: e.end.dateTime,
+                    meetLink: e.hangoutLink,
+                    status: 'upcoming'
+                }));
+
+            return new ApiResponse(HttpStatus.OK, 'Google Meet events fetched successfully', meetEvents);
+
+        } catch (error) {
+            // D. Handle 401 (Expired Token) and attempt silent refresh
+            if (axios.isAxiosError(error) && error.response?.status === 401 && attemptCount === 0 && user.google_refresh_token) {
+                this.logger.warn(`Token expired for user ${userId}. Attempting silent refresh...`);
+
+                // 1. Refresh the token
+                const newToken = await this.refreshGoogleToken(userId, user.google_refresh_token);
+
+                // 2. Retry the function with the new token
+                return this.fetchCalendarEvents(userId, 1); // Retry once with the new token
+            }
+
+            // E. Final failure
+            this.logger.error(`Failed to fetch calendar: ${error.message}`);
+            throw new Error('Google Token Expired. Please login with Google again.');
+        }
+    }
+
+    // 2. Find All Users
+    async findAll(): Promise<ApiResponse<UserResponseDto[]>> {
+        const { data, error } = await this.supabase.from('users').select('*');
+        if (error) throw new Error(error.message);
         return new ApiResponse(HttpStatus.OK, MESSAGES.USERS_FOUND, data as UserResponseDto[]);
     }
 
+    // 3. Find One User
     async findOne(id: string): Promise<ApiResponse<UserResponseDto>> {
-        const { data, error } = await this.supabase
-            .from('users')
-            .select('*')
-            .eq('id', id)
-            .single();
-
-        if (error) {
-            this.logger.error(`Failed to fetch user ${id}: ${error.message}`);
-            throw new Error(error.message);
-        }
-
+        const { data, error } = await this.supabase.from('users').select('*').eq('id', id).single();
+        if (error) throw new Error(error.message);
         return new ApiResponse(HttpStatus.OK, MESSAGES.USER_FOUND, data as UserResponseDto);
-    }
-
-    async login(email: string, password: string): Promise<ApiResponse<any>> {
-        const { data, error } = await this.supabase.auth.signInWithPassword({
-            email,
-            password,
-        });
-
-        if (error) {
-            this.logger.error(`Login failed for ${email}: ${error.message}`);
-            throw new Error(error.message);
-        }
-
-        return new ApiResponse(HttpStatus.OK, MESSAGES.USER_LOGGED_IN, data);
     }
 }
