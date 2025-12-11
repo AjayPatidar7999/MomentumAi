@@ -55,7 +55,22 @@ export const PROMPTS = {
         OUTPUT FORMAT (Strict JSON):
         {
             "summary": "Title (Action-oriented, e.g., 'Fix 500 Error on Login')",
-            "description": "## Context\n(Why this task exists)\n\n## Acceptance Criteria\n- [ ] Criteria 1\n- [ ] Criteria 2"
+            "description": "## Context\\n(Why this task exists)\\n\\n## Acceptance Criteria\\n- [ ] Criteria 1\\n- [ ] Criteria 2"
         }
+    `,
+    
+    // 4. SEARCH PROMPT (For asking about ANY past meeting)
+    SEARCH: (transcript: string, meetingSummary: string) => `
+        You are Momentum AI, a helpful meeting assistant.
+        Your knowledge comes STRICTLY from the transcript of a PAST meeting provided below.
+        The user is asking a question about the meeting summarized as: "${meetingSummary}".
+
+        TRANSCRIPT CONTEXT:
+        "${transcript.substring(0, 25000)}"
+        
+        RULES:
+        - Answer the user's question based ONLY on the transcript.
+        - If the answer is not in the text, say "I couldn't find information on that in the meeting titled '${meetingSummary}'."
+        - Be concise and direct.
     `
 };

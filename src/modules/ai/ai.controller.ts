@@ -39,4 +39,33 @@ export class AiController {
 
         return new ApiResponse(HttpStatus.OK, 'Answer generated', answer);
     }
+
+    // ... inside the AiController class
+
+    @Post('search')
+    @ApiOperation({ summary: 'Ask a question about ANY past meeting' })
+    @ApiBody({ schema: { type: 'object', properties: { query: { type: 'string' } } } })
+    async searchAndChat(@Req() req: any, @Body('query') query: string): Promise<ApiResponse<string>> {
+        const userId = req.user.sub || req.user.id;
+        
+        if (!query) throw new BadRequestException('Query is required');
+
+        // 1. Find the most relevant past meeting
+        const relevantMeeting = await this.meetingsService.findRelevantMeeting(userId, query);
+
+        if (!relevantMeeting) {
+            return new ApiResponse(HttpStatus.OK, 'No relevant meetings found', "I couldn't find any past meetings related to that topic.");
+        }
+
+        // 2. Extract the context and the question from the user's query
+        // Simple split for now: "in the [meeting name] meeting, [question]"
+        const question = query; // For now, we use the whole query as the question
+        const transcript = relevantMeeting.transcript.raw || relevantMeeting.transcript.text;
+        const meetingSummary = relevantMeeting.analytics.summary;
+
+        // 3. Ask the AI to answer based on that specific meeting's transcript
+        const answer = await this.aiService.searchPastMeetings(transcript, meetingSummary, question);
+
+        return new ApiResponse(HttpStatus.OK, 'Answer generated from past meeting', answer);
+    }
 }

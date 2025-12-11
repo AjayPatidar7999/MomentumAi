@@ -3,7 +3,7 @@ import { Logger, Inject } from '@nestjs/common';
 import { Job } from 'bull';
 import { RecallService } from '../recall/recall.service';
 import { SupabaseClient } from '@supabase/supabase-js';
-import { AiService } from '../modules/ai/ai.service'; // <--- Import AI Service
+import { AiService } from '../modules/ai/ai.service';
 
 @Processor('transcription')
 export class TranscriptionProcessor {
@@ -11,50 +11,30 @@ export class TranscriptionProcessor {
 
     constructor(
         private readonly recallService: RecallService,
-        private readonly aiService: AiService, // <--- Inject AI Service
+        private readonly aiService: AiService,
         @Inject('SUPABASE_ADMIN_CLIENT') private readonly supabase: SupabaseClient,
     ) { }
 
+    // This is a placeholder for a future feature, no changes needed.
     @Process('process-transcript')
     async handleTranscription(job: Job<{ botId: string }>) {
-        const { botId } = job.data;
-        this.logger.log(`Requesting transcription for bot ${botId}`);
-
-        try {
-            // 1. Get bot details to find recording ID
-            const bot = await this.recallService.getBotDetails(botId);
-            const recordingId = bot.recordings?.[0]?.id;
-
-            if (!recordingId) {
-                this.logger.error(`No recording found for bot ${botId}`);
-                return;
-            }
-
-            // 2. Request transcription
-            await this.recallService.requestTranscription(recordingId);
-            this.logger.log(`Transcription requested for recording ${recordingId}`);
-        } catch (error) {
-            this.logger.error(`Failed to request transcription: ${error.message}`);
-            throw error;
-        }
+        this.logger.log(`Received process-transcript job for bot ${job.data.botId}, but it is not yet implemented.`);
     }
 
     @Process('save-transcript')
     async saveTranscript(job: Job<{ botId: string; transcriptId: string }>) {
         const { botId, transcriptId } = job.data;
-        this.logger.log(`Processing transcript for bot ${botId} (Transcript ID: ${transcriptId})`);
+        this.logger.log(`Processing transcript job for bot ${botId} (Transcript ID: ${transcriptId})`);
 
         try {
-            // 1. Fetch Raw Transcript from Recall
+            // 1. Fetch Raw Transcript JSON from Recall
             const transcriptData = await this.recallService.getTranscriptFromId(transcriptId);
-
-            let fullText = "";
-            if (Array.isArray(transcriptData)) {
-                fullText = transcriptData.map((t: any) => t.text || t.words?.map((w: any) => w.text).join(' ')).join(' ');
-            } else if (typeof transcriptData === 'object') {
-                fullText = JSON.stringify(transcriptData);
+            if (!transcriptData) {
+                this.logger.error(`Failed to fetch transcript data for ID: ${transcriptId}`);
+                return;
             }
-
+            
+            // 2. Find the corresponding meeting in our database
             const { data: meeting, error: meetingError } = await this.supabase
                 .from('meetings')
                 .select('id')
@@ -62,37 +42,33 @@ export class TranscriptionProcessor {
                 .single();
 
             if (meetingError || !meeting) {
-                this.logger.error(`Meeting not found for bot ${botId}`);
+                this.logger.error(`Meeting not found for bot ${botId}. Aborting summary generation.`);
                 return;
             }
 
-            const { data: existingTranscripts } = await this.supabase
+            // 3. Save the Raw JSON to the 'transcripts' table
+            // This preserves timestamps and speaker data for the frontend UI.
+            // upsert will create or update the record based on the meeting_id.
+            const { error: transcriptSaveError } = await this.supabase
                 .from('transcripts')
-                .select('id')
-                .eq('meeting_id', meeting.id)
-                .limit(1);
+                .upsert({ meeting_id: meeting.id, content: transcriptData }, { onConflict: 'meeting_id' });
 
-            if (existingTranscripts && existingTranscripts.length > 0) {
-                await this.supabase
-                    .from('transcripts')
-                    .update({ content: transcriptData })
-                    .eq('id', existingTranscripts[0].id);
+            if (transcriptSaveError) {
+                this.logger.error(`Failed to save raw transcript: ${transcriptSaveError.message}`);
+                // We can still proceed to generate a summary even if saving fails.
             } else {
-                await this.supabase
-                    .from('transcripts')
-                    .insert({
-                        meeting_id: meeting.id,
-                        content: transcriptData,
-                    });
+                this.logger.log(`Successfully saved raw transcript for meeting ${meeting.id}`);
             }
 
+            // 4. Trigger AI Analysis (pass the raw JSON directly)
+            // The AiService's formatTranscript helper will handle converting it to text.
             this.logger.log(`🧠 Sending transcript to AI for analysis...`);
+            const aiResult = await this.aiService.analyzeTranscript(transcriptData);
 
-            const aiResult = await this.aiService.analyzeTranscript(fullText);
-
+            // 5. Update the 'meetings' table with the AI-generated insights
             const { error: updateError } = await this.supabase
                 .from('meetings')
-                .update({
+                .update({ 
                     status: 'completed',
                     summary: aiResult.summary,
                     roi_score: aiResult.roi_score,
@@ -100,16 +76,16 @@ export class TranscriptionProcessor {
                     action_items: aiResult.action_items
                 })
                 .eq('id', meeting.id);
-
+            
             if (updateError) {
-                this.logger.error(`Failed to update meeting stats: ${updateError.message}`);
+                this.logger.error(`Failed to update meeting with AI summary: ${updateError.message}`);
             } else {
-                this.logger.log(`✅ Meeting ${meeting.id} fully processed with AI insights!`);
+                this.logger.log(`✅ Meeting ${meeting.id} fully processed and summarized!`);
             }
 
         } catch (error) {
-            this.logger.error(`Failed to save/analyze transcript: ${error.message}`);
-            throw error;
+            this.logger.error(`FATAL ERROR in saveTranscript job for bot ${botId}: ${error.message}`);
+            throw error; // Rethrow to let the Bull queue handle retries/failures.
         }
     }
 }

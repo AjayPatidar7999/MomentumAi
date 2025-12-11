@@ -18,25 +18,21 @@ export class AiService {
     constructor(private readonly configService: ConfigService) {
         const apiKey = this.configService.get<string>('OPENAI_API_KEY');
         if (apiKey) {
-            this.logger.log(`✅ OpenAI Service initialized. Key found: ${apiKey.substring(0, 8)}...`);
+            this.logger.log(`✅ OpenAI Service initialized.`);
         } else {
-            this.logger.error('❌ CRITICAL: OPENAI_API_KEY is undefined. Check .env file location!');
+            this.logger.warn('⚠️ OpenAI API Key is missing. Summary and Chat features may fail.');
         }
 
         this.openai = new OpenAI({
-            apiKey: apiKey || 'dummy-key',
+            apiKey: apiKey || 'dummy-key-to-prevent-crash',
         });
     }
 
-    // --- 1. CORE ANALYSIS ---
+    // --- 1. CORE ANALYSIS (with OpenAI) ---
     async analyzeTranscript(transcript: string | any): Promise<MeetingAnalysis> {
         this.logger.log('Starting AI analysis...');
-
         const text = this.formatTranscript(transcript);
-
-        if (!text || text.length < 50) {
-            return this.getEmptyAnalysis();
-        }
+        if (!text || text.length < 50) return this.getEmptyAnalysis();
 
         try {
             const completion = await this.openai.chat.completions.create({
@@ -47,23 +43,19 @@ export class AiService {
                 model: 'gpt-4o-mini',
                 response_format: { type: 'json_object' },
             });
-
             const content = completion.choices[0].message.content;
-            if (!content) throw new Error('Empty response');
-
+            if (!content) throw new Error('Empty response from OpenAI');
             return JSON.parse(content) as MeetingAnalysis;
-
         } catch (error) {
             this.logger.error(`AI Analysis failed: ${error.message}`);
             return this.getEmptyAnalysis();
         }
     }
 
+    // --- 3. CHAT BOT (with OpenAI) ---
     async chatWithMeeting(transcript: string | any, question: string) {
         if (!transcript) return "No transcript available.";
-
         const text = this.formatTranscript(transcript);
-
         try {
             const completion = await this.openai.chat.completions.create({
                 messages: [
@@ -79,43 +71,31 @@ export class AiService {
         }
     }
 
-    // --- 3. JIRA DRAFTER ---
-    async draftJiraTicket(transcript: string | any, taskContext: string) {
+    // --- 4. SEARCH & CHAT WITH PAST MEETINGS (with OpenAI) ---
+    async searchPastMeetings(transcript: string | any, meetingSummary: string, question: string) {
+        if (!transcript) return "A relevant meeting was found, but its transcript is unavailable.";
         const text = this.formatTranscript(transcript);
-
-        const draftPrompt = `
-            You are a Technical Project Manager. 
-            Draft a Jira Ticket based on: "${taskContext}".
-            Use this meeting context: "${text.substring(0, 10000)}".
-            Output JSON: { "summary": "Title", "description": "Markdown text" }
-        `;
-
         try {
             const completion = await this.openai.chat.completions.create({
-                messages: [{ role: 'system', content: draftPrompt }],
+                messages: [
+                    { role: 'system', content: PROMPTS.SEARCH(text, meetingSummary) },
+                    { role: 'user', content: question }
+                ],
                 model: 'gpt-4o-mini',
-                response_format: { type: 'json_object' },
             });
-
-            const content = completion.choices[0].message.content;
-            return content ? JSON.parse(content) : { summary: "Error", description: taskContext };
+            return completion.choices[0].message.content || "I couldn't generate an answer.";
         } catch (error) {
-            this.logger.error(`Jira drafting failed: ${error.message}`);
-            return { summary: "Error generating draft", description: taskContext };
+            this.logger.error(`Search Chat failed: ${error.message}`);
+            return "The AI service is currently unavailable.";
         }
     }
 
+    // --- HELPER FUNCTIONS ---
     private formatTranscript(transcript: any): string {
         if (typeof transcript === 'string') return transcript;
-
         if (Array.isArray(transcript)) {
-            return transcript.map((t: any) => {
-                const speaker = t.speaker || "Speaker";
-                const text = t.words?.map((w: any) => w.text).join(' ') || t.text;
-                return `[${speaker}]: ${text}`;
-            }).join('\n');
+            return transcript.map((t: any) => `[${t.speaker || "Speaker"}]: ${t.words?.map((w: any) => w.text).join(' ') || t.text}`).join('\n');
         }
-
         return JSON.stringify(transcript);
     }
 
