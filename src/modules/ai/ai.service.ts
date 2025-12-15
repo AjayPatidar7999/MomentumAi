@@ -1,7 +1,9 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable, Inject, Logger, BadRequestException, forwardRef } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { SupabaseClient } from '@supabase/supabase-js';
 import OpenAI from 'openai';
 import { PROMPTS } from './prompts';
+import { MeetingsService } from '../../meetings/meetings.service';
 
 export interface MeetingAnalysis {
     summary: string;
@@ -15,33 +17,83 @@ export class AiService {
     private readonly logger = new Logger(AiService.name);
     private openai: OpenAI;
 
-    constructor(private readonly configService: ConfigService) {
+    constructor(
+        @Inject('SUPABASE_ADMIN_CLIENT') private readonly supabase: SupabaseClient,
+        private readonly configService: ConfigService,
+        @Inject(forwardRef(() => MeetingsService)) 
+        private readonly meetingsService: MeetingsService,
+    ) {
         const apiKey = this.configService.get<string>('OPENAI_API_KEY');
-        if (apiKey) {
-            this.logger.log(`✅ OpenAI Service initialized.`);
-        } else {
-            this.logger.warn('⚠️ OpenAI API Key is missing. Summary and Chat features may fail.');
-        }
-
-        this.openai = new OpenAI({
-            apiKey: apiKey || 'dummy-key-to-prevent-crash',
-        });
+        if (apiKey) { this.logger.log(`✅ OpenAI Service initialized.`); }
+        else { this.logger.warn('⚠️ OpenAI API Key is missing.'); }
+        this.openai = new OpenAI({ apiKey: apiKey || 'dummy-key' });
     }
 
-    // --- 1. CORE ANALYSIS (with OpenAI) ---
+    async handleStatefulChat(
+        userId: string, question: string, sessionId?: string, context: { meetingId?: string; searchQuery?: string } = {}
+    ) {
+        let history: any[] = [];
+        let currentSessionId = sessionId;
+        let meetingContext: any = null;
+
+        if (sessionId) {
+            const { data: session } = await this.supabase.from('chat_sessions').select('history, meeting_id').eq('id', sessionId).eq('user_id', userId).single();
+            if (session) {
+                history = session.history || [];
+                if (session.meeting_id) context.meetingId = session.meeting_id;
+            }
+        }
+
+        if (context.meetingId) {
+            const meetingResponse = await this.meetingsService.getMeetingById(userId, context.meetingId);
+            meetingContext = meetingResponse.data;
+        } else if (context.searchQuery) {
+            meetingContext = await this.meetingsService.findRelevantMeeting(userId, context.searchQuery);
+        }
+
+        if (!meetingContext) {
+            return { answer: "I couldn't find a relevant meeting for that topic.", sessionId: currentSessionId };
+        }
+        
+        const rawTranscript = meetingContext.transcript.raw || meetingContext.transcript.text;
+        const formattedTranscript = this.formatTranscript(rawTranscript);
+        const meetingSummary = meetingContext.analytics.summary;
+
+        const promptTemplate = context.searchQuery ? PROMPTS.SEARCH : PROMPTS.CHAT;
+        
+        const systemPrompt = promptTemplate
+            .replace('{transcript}', formattedTranscript.substring(0, 25000))
+            .replace('{meetingSummary}', meetingSummary || 'this meeting');
+
+        const messages: any[] = [ { role: 'system', content: systemPrompt }, ...history, { role: 'user', content: question }];
+        
+        try {
+            const completion = await this.openai.chat.completions.create({ messages, model: 'gpt-4o-mini' });
+            const answer = completion.choices[0].message.content || "No answer generated.";
+            const newHistory = [...history, { role: 'user', content: question }, { role: 'assistant', content: answer }];
+
+            if (currentSessionId) {
+                await this.supabase.from('chat_sessions').update({ history: newHistory }).eq('id', currentSessionId);
+            } else {
+                const { data: newSession, error } = await this.supabase.from('chat_sessions').insert({ user_id: userId, meeting_id: meetingContext.id, history: newHistory }).select('id').single();
+                if (error || !newSession) throw new Error(`Failed to create chat session: ${error?.message}`);
+                currentSessionId = newSession.id;
+            }
+
+            return { answer, sessionId: currentSessionId };
+        } catch (error) {
+            this.logger.error(`Stateful Chat failed: ${error.message}`);
+            return { answer: "The AI service is currently unavailable.", sessionId: currentSessionId };
+        }
+    }
+
     async analyzeTranscript(transcript: string | any): Promise<MeetingAnalysis> {
-        this.logger.log('Starting AI analysis...');
         const text = this.formatTranscript(transcript);
         if (!text || text.length < 50) return this.getEmptyAnalysis();
-
         try {
             const completion = await this.openai.chat.completions.create({
-                messages: [
-                    { role: 'system', content: PROMPTS.ANALYSIS },
-                    { role: 'user', content: `Analyze this transcript:\n\n${text.substring(0, 30000)}` }
-                ],
-                model: 'gpt-4o-mini',
-                response_format: { type: 'json_object' },
+                messages: [ { role: 'system', content: PROMPTS.ANALYSIS }, { role: 'user', content: `Analyze this transcript:\n\n${text.substring(0, 30000)}` }],
+                model: 'gpt-4o-mini', response_format: { type: 'json_object' },
             });
             const content = completion.choices[0].message.content;
             if (!content) throw new Error('Empty response from OpenAI');
@@ -52,45 +104,6 @@ export class AiService {
         }
     }
 
-    // --- 3. CHAT BOT (with OpenAI) ---
-    async chatWithMeeting(transcript: string | any, question: string) {
-        if (!transcript) return "No transcript available.";
-        const text = this.formatTranscript(transcript);
-        try {
-            const completion = await this.openai.chat.completions.create({
-                messages: [
-                    { role: 'system', content: PROMPTS.CHAT(text) },
-                    { role: 'user', content: question }
-                ],
-                model: 'gpt-4o-mini',
-            });
-            return completion.choices[0].message.content || "No answer generated.";
-        } catch (error) {
-            this.logger.error(`Chat failed: ${error.message}`);
-            return "AI service unavailable.";
-        }
-    }
-
-    // --- 4. SEARCH & CHAT WITH PAST MEETINGS (with OpenAI) ---
-    async searchPastMeetings(transcript: string | any, meetingSummary: string, question: string) {
-        if (!transcript) return "A relevant meeting was found, but its transcript is unavailable.";
-        const text = this.formatTranscript(transcript);
-        try {
-            const completion = await this.openai.chat.completions.create({
-                messages: [
-                    { role: 'system', content: PROMPTS.SEARCH(text, meetingSummary) },
-                    { role: 'user', content: question }
-                ],
-                model: 'gpt-4o-mini',
-            });
-            return completion.choices[0].message.content || "I couldn't generate an answer.";
-        } catch (error) {
-            this.logger.error(`Search Chat failed: ${error.message}`);
-            return "The AI service is currently unavailable.";
-        }
-    }
-
-    // --- HELPER FUNCTIONS ---
     private formatTranscript(transcript: any): string {
         if (typeof transcript === 'string') return transcript;
         if (Array.isArray(transcript)) {
@@ -100,11 +113,6 @@ export class AiService {
     }
 
     private getEmptyAnalysis(): MeetingAnalysis {
-        return {
-            summary: 'Analysis failed or transcript too short.',
-            key_decisions: [],
-            action_items: [],
-            roi_score: 0
-        };
+        return { summary: 'Analysis failed or transcript too short.', key_decisions: [], action_items: [], roi_score: 0 };
     }
 }
