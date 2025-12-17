@@ -177,13 +177,17 @@ export class UsersService {
 
     async syncCalendarEvents(userId: string) {
         try {
+            //Fetch fresh events from Google
             const response = await this.fetchCalendarEvents(userId);
+            if (!response || !response.data) return;
             const events = response.data;
 
-            if (!events || events.length === 0) {
+            if (events.length === 0) {
+                this.logger.log(`No upcoming events to sync for user ${userId}.`);
                 return;
             }
 
+            //Prepare data for saving
             const upsertData = events.map((e: any) => ({
                 user_id: userId,
                 google_event_id: e.id,
@@ -192,21 +196,21 @@ export class UsersService {
                 end_time: e.endTime,
                 meet_link: e.meetLink,
                 status: e.status,
-                updated_at: new Date(),
             }));
 
+            //Save to `calendar_events` table
             const { error } = await this.supabase
                 .from('calendar_events')
-                .upsert(upsertData, { onConflict: 'user_id,google_event_id' });
+                .upsert(upsertData, { onConflict: 'user_id,google_event_id' }); 
 
             if (error) {
-                this.logger.error(`Failed to sync events for user ${userId}: ${error.message}`);
+                this.logger.error(`Failed to sync calendar_events for user ${userId}: ${error.message}`);
             } else {
-                this.logger.log(`Synced ${events.length} events for user ${userId}`);
+                this.logger.log(`✅ Synced ${events.length} events to local DB for user ${userId}`);
             }
 
         } catch (error) {
-            this.logger.warn(`Sync failed for user ${userId}: ${error.message}`);
+            this.logger.warn(`Calendar sync failed for user ${userId}: ${error.message}`);
         }
     }
 
