@@ -58,9 +58,8 @@ export class AiService {
         const rawTranscript = meetingContext.transcript.raw || meetingContext.transcript.text;
         const formattedTranscript = this.formatTranscript(rawTranscript);
         const meetingSummary = meetingContext.analytics.summary;
-
-        const promptTemplate = context.searchQuery ? PROMPTS.SEARCH : PROMPTS.CHAT;
         
+        const promptTemplate = context.searchQuery ? PROMPTS.SEARCH : PROMPTS.CHAT;
         const systemPrompt = promptTemplate
             .replace('{transcript}', formattedTranscript.substring(0, 25000))
             .replace('{meetingSummary}', meetingSummary || 'this meeting');
@@ -73,7 +72,7 @@ export class AiService {
             const newHistory = [...history, { role: 'user', content: question }, { role: 'assistant', content: answer }];
 
             if (currentSessionId) {
-                await this.supabase.from('chat_sessions').update({ history: newHistory }).eq('id', currentSessionId);
+                await this.supabase.from('chat_sessions').update({ history: newHistory, expires_at: new Date(Date.now() + 3600 * 1000) }).eq('id', currentSessionId);
             } else {
                 const { data: newSession, error } = await this.supabase.from('chat_sessions').insert({ user_id: userId, meeting_id: meetingContext.id, history: newHistory }).select('id').single();
                 if (error || !newSession) throw new Error(`Failed to create chat session: ${error?.message}`);
