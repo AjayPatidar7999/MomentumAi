@@ -1,0 +1,73 @@
+service: momentum-api
+
+useDotenv: true
+
+provider:
+  name: aws
+  runtime: nodejs20.x
+  region: ap-south-1
+  stage: ${opt:stage, 'dev'}
+  environment:
+    NODE_ENV: ${env:NODE_ENV, 'production'}
+    PORT: ${env:PORT, '3000'}
+    SUPABASE_SERVICE_ROLE_KEY: ${env:SUPABASE_SERVICE_ROLE_KEY}
+    SUPABASE_JWT_SECRET: ${env:SUPABASE_JWT_SECRET}    
+    SQS_QUEUE_URL: { Ref: TranscriptionQueue }
+  iamRoleStatements:
+    - Effect: Allow
+      Action:
+        - sqs:SendMessage
+        - sqs:ReceiveMessage
+      Resource:
+        - Fn::GetAtt: [ TranscriptionQueue, Arn ]
+
+plugins:
+  - serverless-plugin-typescript
+  - serverless-dotenv-plugin
+  - serverless-offline-sqs
+  - serverless-offline
+
+functions:
+  main:
+    handler: src/lambda.handler
+    events:
+      - http:
+          method: ANY
+          path: /
+      - http:
+          method: ANY
+          path: '{proxy+}'
+
+  worker:
+    handler: src/worker.handler
+    timeout: 300 # 5 minutes for long transcription processing
+    events:
+      - sqs:
+          arn:
+            Fn::GetAtt:
+              - TranscriptionQueue
+              - Arn
+          batchSize: 1
+
+resources:
+  Resources:
+    TranscriptionQueue:
+      Type: AWS::SQS::Queue
+      Properties:
+        QueueName: ${self:service}-${self:provider.stage}-transcription-queue
+        VisibilityTimeout: 300
+
+custom:
+  serverlessPluginTypescript:
+    tsConfigFileLocation: './tsconfig.serverless.json'
+  serverless-offline-sqs:
+    autoCreate: true
+    apiVersion: '2012-11-05'
+    endpoint: http://localhost:9324
+    region: ap-south-1
+    accessKeyId: root
+    secretAccessKey: root
+    skipCacheInvalidation: false
+
+  serverless-offline:
+    noPrependStageInUrl: true

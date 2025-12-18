@@ -4,6 +4,7 @@ import axios from 'axios';
 import { ConfigService } from '@nestjs/config'; // <--- ADDED
 import { CreateUserDto } from './dto/create-user.dto';
 import { UserResponseDto } from './dto/user-response.dto';
+import { LoginResponseDto } from './dto/login-response.dto';
 import { ApiResponse } from '../../common/dto/api-response.dto';
 import { MESSAGES } from '../../common/constants/messages';
 
@@ -87,11 +88,24 @@ export class UsersService {
         return new ApiResponse(HttpStatus.CREATED, MESSAGES.USER_CREATED, profileData as UserResponseDto);
     }
 
-    // 4. Login (Email/Password)
-    async login(email: string, password: string): Promise<ApiResponse<any>> {
+    async login(email: string, password: string): Promise<ApiResponse<LoginResponseDto>> {
         const { data, error } = await this.supabase.auth.signInWithPassword({ email, password });
+
         if (error) throw new BadRequestException(error.message);
-        return new ApiResponse(HttpStatus.OK, MESSAGES.USER_LOGGED_IN, data);
+        if (!data.user || !data.session) throw new BadRequestException('Login failed: Invalid response from Auth provider');
+
+        const result: LoginResponseDto = {
+            id: data.user.id,
+            email: data.user.email,
+            email_confirmed_at: data.user.email_confirmed_at,
+            phone: data.user.phone,
+            last_sign_in_at: data.user.last_sign_in_at,
+            name: data.user.user_metadata?.name || '',
+            access_token: data.session.access_token,
+            refresh_token: data.session.refresh_token,
+        };
+
+        return new ApiResponse(HttpStatus.OK, MESSAGES.USER_LOGGED_IN, result);
     }
 
     // 5. Generate OAuth URL (Google/GitHub)
@@ -201,7 +215,7 @@ export class UsersService {
             //Save to `calendar_events` table
             const { error } = await this.supabase
                 .from('calendar_events')
-                .upsert(upsertData, { onConflict: 'user_id,google_event_id' }); 
+                .upsert(upsertData, { onConflict: 'user_id,google_event_id' });
 
             if (error) {
                 this.logger.error(`Failed to sync calendar_events for user ${userId}: ${error.message}`);

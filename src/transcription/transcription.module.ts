@@ -1,19 +1,16 @@
-import { Module } from '@nestjs/common';
-import { BullModule } from '@nestjs/bull';
+import { Module, forwardRef } from '@nestjs/common';
 import { TranscriptionService } from './transcription.service';
 import { RecallModule } from '../recall/recall.module';
-import { TranscriptionProcessor } from './transcription.processor';
-import { AiModule } from '../modules/ai/ai.module'; // <--- Import AiModule
+import { SupabaseModule } from '../common/supabase/supabase.module';
+import { AiModule } from '../modules/ai/ai.module';
 
 @Module({
   imports: [
-    BullModule.registerQueue({
-      name: 'transcription',
-    }),
-    RecallModule,
-    AiModule, // <--- Add AiModule here
+    SupabaseModule,
+    AiModule,
+    forwardRef(() => RecallModule),
   ],
-  providers: [TranscriptionService, TranscriptionProcessor],
-  exports: [BullModule],
+  providers: [TranscriptionService],
+  exports: [TranscriptionService],
 })
 export class TranscriptionModule { }
