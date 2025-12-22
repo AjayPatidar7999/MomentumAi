@@ -29,24 +29,58 @@ export class MeetingsService {
         });
     }
 
-    async createMeeting(userId: string, meetingUrl: string): Promise<ApiResponse<any>> {
+    // --- 2. CREATE MEETING (Updated for Robustness) ---
+    async createMeeting(userId: string, meetingUrl: string, userName?: string, googleEventId?: string, startTime?: Date, endTime?: Date): Promise<ApiResponse<any>> {
         this.logger.log(`Creating meeting for user ${userId} with URL ${meetingUrl}`);
         try {
-            // 1. Fetch user's display name for Bot Branding
-            const { data: user } = await this.supabase.from('users').select('display_name').eq('id', userId).single();
-            const botDisplayName = `Momentum (${user?.display_name || 'User'})`;
+            let botName = 'Momentum Assistant';
+            if (userName) botName = `${userName}'s Momentum Assistant`;
 
-            // 2. Create Recall bot with the dynamic name
-            const bot = await this.recallService.createBot(meetingUrl, botDisplayName);
-            
+            // 1. Fetch User Profile for Bot Naming (Only if name not provided)
+            if (!userName) {
+                const { data: user } = await this.supabase
+                    .from('users')
+                    .select('display_name, email')
+                    .eq('id', userId)
+                    .single();
+
+                if (user) {
+                    const name = user.display_name || user.email?.split('@')[0];
+                    if (name) {
+                        botName = `${name}'s Momentum Assistant`;
+                    }
+                }
+            }
+
+            const bot = await this.recallService.createBot(meetingUrl, botName);
             this.logger.log(`Bot created in Recall: ${bot.id}`);
+
+            const insertData: any = {
+                user_id: userId,
+                meeting_url: meetingUrl,
+                bot_id: bot.id,
+                recall_id: bot.id,
+                status: 'scheduled',
+                summary: null,
+                roi_score: 0,
+                key_decisions: [],
+                action_items: []
+            };
+
+            if (googleEventId) insertData.google_event_id = googleEventId;
+            if (startTime) insertData.start_time = startTime;
+            if (endTime) insertData.end_time = endTime;
+
             const { data, error } = await this.supabase
                 .from('meetings')
-                .insert({
-                    user_id: userId, meeting_url: meetingUrl, bot_id: bot.id, recall_id: bot.id, status: 'scheduled'
-                }).select().single();
-            if (error) throw new Error(`Database Error: ${error.message}`);
-            
+                .insert(insertData)
+                .select()
+                .single();
+
+            if (error) {
+                this.logger.error(`❌ DB Insert Failed: ${error.message} (Code: ${error.code})`);
+                throw new Error(`Database Error: ${error.message}`);
+            }
             return new ApiResponse(HttpStatus.CREATED, MESSAGES.MEETING_CREATED, data);
         } catch (err) {
             this.logger.error(`Create Meeting Failed: ${err.message}`);
@@ -68,7 +102,7 @@ export class MeetingsService {
     async getMeetingById(userId: string, id: string): Promise<ApiResponse<any>> {
         const { data: meeting, error: meetingError } = await this.supabase.from('meetings').select('*').eq('id', id).eq('user_id', userId).single();
         if (meetingError || !meeting) throw new NotFoundException(`Meeting not found`);
-        
+
         const { data: transcriptData } = await this.supabase.from('transcripts').select('content').eq('meeting_id', id).single();
         let readableTranscript = "No transcript available yet.";
         let rawContent = transcriptData?.content;

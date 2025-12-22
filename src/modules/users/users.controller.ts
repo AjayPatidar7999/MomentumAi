@@ -1,18 +1,23 @@
 import { Controller, Get, Post, Body, Param, UseGuards, Query, Req, HttpStatus, Patch } from '@nestjs/common';
 import { UsersService } from './users.service';
+import { IntegrationsService } from './integrations.service';
 import { CreateUserDto } from './dto/create-user.dto';
 import { UserResponseDto } from './dto/user-response.dto';
 import { LoginUserDto } from './dto/login-user.dto';
 import { OAuthLoginDto } from './dto/oauth-login.dto';
 import { SaveProviderTokenDto } from './dto/save-provider-token.dto';
+import { JiraIntegrationDto } from './dto/jira-integration.dto';
 import { ApiTags, ApiOperation, ApiBearerAuth, ApiBody } from '@nestjs/swagger';
 import { SupabaseAuthGuard } from '../../common/auth/supabase-auth.guard';
 import { ApiResponse } from '../../common/dto/api-response.dto';
 
-@ApiTags('users')
+@ApiTags('Users')
 @Controller('users')
 export class UsersController {
-    constructor(private readonly usersService: UsersService) { }
+    constructor(
+        private readonly usersService: UsersService,
+        private readonly integrationsService: IntegrationsService
+    ) { }
 
     @Post('login')
     @ApiOperation({ summary: 'Login with Email/Password' })
@@ -100,5 +105,14 @@ export class UsersController {
         const userId = req.user.sub || req.user.id;
         const result = await this.usersService.updateJiraProject(userId, projectKey);
         return new ApiResponse(HttpStatus.OK, 'Jira project preference updated successfully', result);
+    }
+
+    @Patch('integrations/jira')
+    @ApiBearerAuth()
+    @UseGuards(SupabaseAuthGuard)
+    @ApiOperation({ summary: 'Update Jira Integration Credentials' })
+    async updateJiraIntegration(@Req() req: any, @Body() dto: JiraIntegrationDto) {
+        const userId = req.user.sub || req.user.id;
+        return this.integrationsService.setJiraCredentials(userId, dto);
     }
 }

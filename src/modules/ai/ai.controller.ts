@@ -14,7 +14,7 @@ class ChatResponse {
     sessionId?: string; // Make sessionId optional to match the service return type
 }
 
-@ApiTags('ai')
+@ApiTags('AI')
 @ApiBearerAuth()
 @UseGuards(SupabaseAuthGuard)
 @Controller('ai')
@@ -22,35 +22,43 @@ export class AiController {
     constructor(
         private readonly aiService: AiService,
         private readonly meetingsService: MeetingsService,
-    ) {}
+    ) { }
 
     @Post('chat')
     @ApiOperation({ summary: 'Ask a question to a specific meeting (with backend memory)' })
-    @ApiBody({ schema: { type: 'object', properties: { 
-        meetingId: { type: 'string' }, 
-        question: { type: 'string' },
-        sessionId: { type: 'string' } // Removed 'required: false'
-    } } })
+    @ApiBody({
+        schema: {
+            type: 'object', properties: {
+                meetingId: { type: 'string' },
+                question: { type: 'string' },
+                sessionId: { type: 'string' } // Removed 'required: false'
+            }
+        }
+    })
     async chatWithMeeting(
-        @Req() req: any, 
+        @Req() req: any,
         @Body() body: { meetingId: string; question: string; sessionId?: string }
     ): Promise<ApiResponse<ChatResponse>> {
         const userId = req.user.sub || req.user.id;
         const { meetingId, question, sessionId } = body;
         if (!meetingId || !question) throw new BadRequestException('Meeting ID and question are required');
-        
+
         const result = await this.aiService.handleStatefulChat(userId, question, sessionId, { meetingId });
         return new ApiResponse(HttpStatus.OK, 'Answer generated', result);
     }
 
     @Post('search')
     @ApiOperation({ summary: 'Ask a question about ANY past meeting (with backend memory)' })
-    @ApiBody({ schema: { type: 'object', properties: { 
-        query: { type: 'string' },
-        sessionId: { type: 'string' } // Removed 'required: false'
-    } } })
+    @ApiBody({
+        schema: {
+            type: 'object', properties: {
+                query: { type: 'string' },
+                sessionId: { type: 'string' } // Removed 'required: false'
+            }
+        }
+    })
     async searchAndChat(
-        @Req() req: any, 
+        @Req() req: any,
         @Body() body: { query: string; sessionId?: string }
     ): Promise<ApiResponse<ChatResponse>> {
         const userId = req.user.sub || req.user.id;

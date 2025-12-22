@@ -1,24 +1,34 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable, Logger, BadRequestException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import axios, { AxiosInstance } from 'axios';
+import { IntegrationsService } from '../users/integrations.service';
 
 @Injectable()
 export class JiraService {
     private readonly logger = new Logger(JiraService.name);
-    private readonly client: AxiosInstance;
 
-    constructor(private readonly configService: ConfigService) {
-        const domain = this.configService.get<string>('JIRA_DOMAIN');
-        const email = this.configService.get<string>('JIRA_EMAIL');
-        const token = this.configService.get<string>('JIRA_API_TOKEN');
+    constructor(
+        private readonly configService: ConfigService,
+        private readonly integrationsService: IntegrationsService
+    ) { }
 
-        if (!domain || !email || !token) {
-            this.logger.error('⚠️ Jira credentials missing in .env');
+    private async getClient(userId: string): Promise<AxiosInstance> {
+        const credentials = await this.integrationsService.getJiraCredentials(userId);
+
+        if (!credentials) {
+            this.logger.warn(`No Jira credentials found for user ${userId}`);
+            throw new BadRequestException('Jira credentials not connected. Please configure them in settings.');
         }
 
-        const auth = Buffer.from(`${email}:${token}`).toString('base64');
+        const { domain, email, api_token } = credentials;
 
-        this.client = axios.create({
+        if (!domain || !email || !api_token) {
+            throw new BadRequestException('Incomplete Jira credentials. Please check your settings.');
+        }
+
+        const auth = Buffer.from(`${email}:${api_token}`).toString('base64');
+
+        return axios.create({
             baseURL: domain,
             headers: {
                 'Authorization': `Basic ${auth}`,
@@ -28,18 +38,21 @@ export class JiraService {
         });
     }
 
-    async getProjects() {
+    async getProjects(userId: string) {
         try {
-            const response = await this.client.get('/rest/api/3/project');
+            const client = await this.getClient(userId);
+            const response = await client.get('/rest/api/3/project');
             return response.data.map((p: any) => ({ key: p.key, name: p.name }));
         } catch (error) {
             this.logger.error(`Failed to fetch projects: ${error.message}`);
-            return [];
+            if (error instanceof BadRequestException) throw error;
+            throw new BadRequestException('Failed to connect to Jira. Check your credentials.');
         }
     }
 
-    async createIssue(projectKey: string, summary: string, description: string) {
+    async createIssue(userId: string, projectKey: string, summary: string, description: string) {
         try {
+            const client = await this.getClient(userId);
             const body = {
                 fields: {
                     project: { key: projectKey },
@@ -56,17 +69,22 @@ export class JiraService {
                 },
             };
 
-            const response = await this.client.post('/rest/api/3/issue', body);
-            
+            const response = await client.post('/rest/api/3/issue', body);
+
+            // Fetch the domain again to construct the URL (optimized: could pass it from getClient but strict typing might get messy, this is fine)
+            // Actually, client.defaults.baseURL is available
+            const baseUrl = client.defaults.baseURL;
+
             return {
                 id: response.data.id,
                 key: response.data.key,
-                url: `${this.configService.get('JIRA_DOMAIN')}/browse/${response.data.key}`
+                url: `${baseUrl}/browse/${response.data.key}`
             };
 
         } catch (error) {
             this.logger.error(`Jira API Error: ${error.response?.data?.errorMessages || error.message}`);
-            return null;
+            if (error instanceof BadRequestException) throw error;
+            throw new BadRequestException(`Failed to create ticket: ${JSON.stringify(error.response?.data?.errorMessages || error.message)}`);
         }
     }
 }

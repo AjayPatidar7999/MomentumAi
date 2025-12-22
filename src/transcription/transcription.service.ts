@@ -47,11 +47,11 @@ export class TranscriptionService {
                     { speaker: hostName, text: "We need to fix the login logic and update the Jira integration.", words: [{ start_timestamp: { relative: 0 }, end_timestamp: { relative: 10 } }] },
                     { speaker: "Team Member", text: "I will handle the documentation tasks today.", words: [{ start_timestamp: { relative: 15 }, end_timestamp: { relative: 30 } }] }
                 ];
-            } 
+            }
             else {
                 // B. Check local DB first (If transcript was already saved, we don't hit the internet)
                 const { data: local } = await this.supabase.from('transcripts').select('content').eq('meeting_id', meeting.id).single();
-                
+
                 if (local?.content) {
                     this.logger.log(`📦 Found transcript in local DB. Skipping AWS S3 download.`);
                     transcriptData = local.content;
@@ -59,11 +59,11 @@ export class TranscriptionService {
                     // C. Fallback to Network (Recall API) only if not in DB
                     this.logger.log(`🌐 Calling Recall API for transcript...`);
                     transcriptData = await this.recallService.getTranscriptFromId(transcriptId);
-                    
+
                     // Save to DB immediately to prevent network errors for meeting
-                    await this.supabase.from('transcripts').upsert({ 
-                        meeting_id: meeting.id, 
-                        content: transcriptData 
+                    await this.supabase.from('transcripts').upsert({
+                        meeting_id: meeting.id,
+                        content: transcriptData
                     }, { onConflict: 'meeting_id' });
                 }
             }
@@ -75,52 +75,62 @@ export class TranscriptionService {
             const participantNames = new Set<string>();
 
             if (Array.isArray(transcriptData) && transcriptData.length > 0) {
-                transcriptData.forEach((seg: any) => { 
+                transcriptData.forEach((seg: any) => {
                     // Support both Recall speaker formats
                     const name = seg.speaker || seg.participant?.name;
-                    if (name) participantNames.add(name); 
+                    if (name) participantNames.add(name);
                 });
 
                 const first = transcriptData[0];
                 const last = transcriptData[transcriptData.length - 1];
-                
-                // Get timestamps
+
                 const start = first.words?.[0]?.start_timestamp?.relative || first.start_time || 0;
-                const end = last.words?.length > 0 
-                    ? last.words[last.words.length - 1]?.end_timestamp?.relative 
+                const endTime = last.words?.length > 0
+                    ? last.words[last.words.length - 1]?.end_timestamp?.relative
                     : (last.end_time || 0);
 
-                const totalSeconds = Math.round(Number(end) - Number(start));
+                const totalSeconds = Math.round(Number(endTime) - Number(start));
                 durationDisplay = `${Math.floor(Math.max(0, totalSeconds) / 60)}m ${Math.max(0, totalSeconds) % 60}s`;
             }
 
             // 4. AI Analysis
             this.logger.log(`🧠 AI is analyzing transcript...`);
             const aiResult = await this.aiService.analyzeTranscript(transcriptData);
-            
-            // 5. Jira Ticket Loop
             const jiraTickets: any[] = [];
             const actionItems = (aiResult.action_items || []) as any[];
             if (projectKey && actionItems.length > 0) {
-                this.logger.log(`🔨 Creating tickets in project [${projectKey}]`);
+                this.logger.log(`🔨 Strict project [${projectKey}] found. Creating tickets...`);
+
                 for (const item of actionItems) {
                     try {
                         const isObject = typeof item === 'object' && item !== null;
-                        const taskText = isObject ? item.task : item;
-                        if (!taskText) continue;
+                        const taskDescription = isObject ? item.task : item;
+
+                        const summary = isObject && item.jira_summary ? item.jira_summary : `[Momentum] ${taskDescription}`;
+                        const description = isObject && item.jira_description ? item.jira_description : taskDescription;
+                        const owner = isObject ? item.owner : 'Unassigned';
+
+                        if (!taskDescription) continue;
 
                         const ticket = await this.jiraService.createIssue(
-                            projectKey, 
-                            `[Momentum] ${String(taskText).substring(0, 80)}`, 
-                            `Owner: ${isObject ? item.owner : 'Unassigned'}\n\n${isObject ? item.jira_description : taskText}\n\nAutomated by Momentum.ai`
+                            meeting.user_id,
+                            projectKey,
+                            String(summary).substring(0, 80),
+                            `Owner: ${owner}\n\n${description}\n\nAutomated by Momentum.ai`
                         );
-                        if (ticket) jiraTickets.push({ key: ticket.key, url: ticket.url });
-                    } catch (e) { this.logger.error(`❌ Jira failure: ${e.message}`); }
+
+                        if (ticket) {
+                            jiraTickets.push({ key: ticket.key, url: ticket.url });
+                            this.logger.log(`✅ Ticket ${ticket.key} created in project [${projectKey}]`);
+                        }
+                    } catch (e) {
+                        this.logger.error(`❌ Jira failure in project ${projectKey}: ${e.message}`);
+                    }
                 }
             }
 
-            // 6.Update to Supabase
-            await this.supabase.from('meetings').update({ 
+            // 5. Update Meeting Record
+            await this.supabase.from('meetings').update({
                 status: 'completed',
                 meeting_title: aiResult.meeting_title,
                 summary: aiResult.summary,
@@ -131,9 +141,9 @@ export class TranscriptionService {
                 meeting_duration: durationDisplay,
                 timeline: aiResult.timeline || [],
                 host_name: hostName,
-                participants: { 
-                    count: participantNames.size || 1, 
-                    names: Array.from(participantNames).length > 0 ? Array.from(participantNames) : [hostName] 
+                participants: {
+                    count: participantNames.size || 1,
+                    names: Array.from(participantNames).length > 0 ? Array.from(participantNames) : [hostName]
                 },
                 speaker_contribution: aiResult.speaker_contribution || []
             }).eq('id', meeting.id);
