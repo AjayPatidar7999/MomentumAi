@@ -241,4 +241,22 @@ export class UsersService {
         if (error) throw new Error(error.message);
         return new ApiResponse(HttpStatus.OK, MESSAGES.USER_FOUND, data as UserResponseDto);
     }
+
+   // --- ADD THIS METHOD TO THE CLASS ---
+    async updateJiraProject(userId: string, projectKey: string) {
+        const { data, error } = await this.supabase
+            .from('users')
+            .update({ jira_project_key: projectKey })
+            .eq('id', userId)
+            .select()
+            .single();
+
+        if (error) {
+            this.logger.error(`❌ Failed to update Jira project key: ${error.message}`);
+            throw new Error(`Database update failed: ${error.message}`);
+        }
+
+        this.logger.log(`🎯 User ${userId} updated preferred Jira project to: ${projectKey}`);
+        return data;
+    }
 }

@@ -1,12 +1,13 @@
-import { Controller, Get, Post, Body, Param, UseGuards, Query, Req } from '@nestjs/common';
+import { Controller, Get, Post, Body, Param, UseGuards, Query, Req, HttpStatus, Patch } from '@nestjs/common';
 import { UsersService } from './users.service';
+import { CreateUserDto } from './dto/create-user.dto';
 import { UserResponseDto } from './dto/user-response.dto';
 import { LoginUserDto } from './dto/login-user.dto';
+import { OAuthLoginDto } from './dto/oauth-login.dto';
 import { SaveProviderTokenDto } from './dto/save-provider-token.dto';
-import { ApiTags, ApiOperation, ApiBearerAuth } from '@nestjs/swagger';
+import { ApiTags, ApiOperation, ApiBearerAuth, ApiBody } from '@nestjs/swagger';
 import { SupabaseAuthGuard } from '../../common/auth/supabase-auth.guard';
 import { ApiResponse } from '../../common/dto/api-response.dto';
-import { LoginResponseDto } from './dto/login-response.dto';
 
 @ApiTags('users')
 @Controller('users')
@@ -14,42 +15,64 @@ export class UsersController {
     constructor(private readonly usersService: UsersService) { }
 
     @Post('login')
-    @ApiOperation({ summary: 'Login with Email/Password to get JWT token' })
-    async login(@Body() loginUserDto: LoginUserDto): Promise<ApiResponse<LoginResponseDto>> {
+    @ApiOperation({ summary: 'Login with Email/Password' })
+    async login(@Body() loginUserDto: LoginUserDto): Promise<ApiResponse<any>> {
         return this.usersService.login(loginUserDto.email, loginUserDto.password);
+    }
+
+    @Get('auth/google')
+    @ApiOperation({ summary: 'Get Google OAuth URL to grab tokens' })
+    async googleAuth(@Query() query: OAuthLoginDto): Promise<ApiResponse<{ url: string }>> {
+        return this.usersService.getOAuthLoginUrl('google', query.redirectTo);
+    }
+
+    @Get('auth/github')
+    @ApiOperation({ summary: 'Get GitHub OAuth URL' })
+    async githubAuth(@Query() query: OAuthLoginDto): Promise<ApiResponse<{ url: string }>> {
+        return this.usersService.getOAuthLoginUrl('github', query.redirectTo);
     }
 
     @Post('sync-google-token')
     @ApiBearerAuth()
     @UseGuards(SupabaseAuthGuard)
-    @ApiOperation({ summary: 'Save Google Calendar Token (Step 1)' })
+    @ApiOperation({ summary: 'Save provider_token and refresh_token from browser to DB' })
     async syncGoogleToken(@Req() req: any, @Body() body: SaveProviderTokenDto): Promise<ApiResponse<any>> {
         const userId = req.user.sub || req.user.id;
         return this.usersService.saveGoogleToken(userId, body.accessToken, body.refreshToken);
     }
 
+    @Get('manual-sync')
+    @ApiBearerAuth()
+    @UseGuards(SupabaseAuthGuard)
+    @ApiOperation({ summary: 'Manually trigger a calendar sync to verify tokens' })
+    async manualSync(@Req() req: any) {
+        const userId = req.user.sub || req.user.id;
+        await this.usersService.syncCalendarEvents(userId);
+        return new ApiResponse(HttpStatus.OK, 'Manual sync triggered. Check terminal logs.', null);
+    }
+
     @Get('calendar-events')
     @ApiBearerAuth()
     @UseGuards(SupabaseAuthGuard)
-    @ApiOperation({ summary: 'Fetch Google Meet Events from Calendar (Step 2)' })
+    @ApiOperation({ summary: 'Fetch events directly from Google API' })
     async getCalendarEvents(@Req() req: any): Promise<ApiResponse<any>> {
         const userId = req.user.sub || req.user.id;
         return this.usersService.fetchCalendarEvents(userId);
     }
 
-    // @Post()
-    // @ApiOperation({ summary: 'Create a new user (Supabase Auth)' })
-    // async create(@Body() createUserDto: CreateUserDto): Promise<ApiResponse<UserResponseDto>> {
-    //     return this.usersService.create(createUserDto);
-    // }
+    @Post()
+    @ApiOperation({ summary: 'Create a new user' })
+    async create(@Body() createUserDto: CreateUserDto): Promise<ApiResponse<UserResponseDto>> {
+        return this.usersService.create(createUserDto);
+    }
 
-    // @Get()
-    // @ApiBearerAuth()
-    // @UseGuards(SupabaseAuthGuard)
-    // @ApiOperation({ summary: 'List all users (Admin)' })
-    // async findAll(): Promise<ApiResponse<UserResponseDto[]>> {
-    //     return this.usersService.findAll();
-    // }
+    @Get()
+    @ApiBearerAuth()
+    @UseGuards(SupabaseAuthGuard)
+    @ApiOperation({ summary: 'Get all users' })
+    async findAll(): Promise<ApiResponse<UserResponseDto[]>> {
+        return this.usersService.findAll();
+    }
 
     @Get(':id')
     @ApiBearerAuth()
@@ -57,5 +80,25 @@ export class UsersController {
     @ApiOperation({ summary: 'Get user by ID' })
     async findOne(@Param('id') id: string): Promise<ApiResponse<UserResponseDto>> {
         return this.usersService.findOne(id);
+    }
+
+    // --- UPDATED: Production-Ready Settings Endpoint ---
+    @Patch('settings/jira')
+    @ApiBearerAuth()
+    @UseGuards(SupabaseAuthGuard)
+    @ApiOperation({ summary: 'Update user preferred Jira Project Key' })
+    @ApiBody({
+        schema: {
+            type: 'object',
+            properties: {
+                projectKey: { type: 'string', example: 'SCRUM', description: 'The Jira Project Key (e.g., SCRUM, DEV, WEB)' }
+            },
+            required: ['projectKey']
+        }
+    })
+    async setJiraProject(@Req() req: any, @Body('projectKey') projectKey: string) {
+        const userId = req.user.sub || req.user.id;
+        const result = await this.usersService.updateJiraProject(userId, projectKey);
+        return new ApiResponse(HttpStatus.OK, 'Jira project preference updated successfully', result);
     }
 }

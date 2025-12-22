@@ -93,17 +93,15 @@ export class MeetingsService {
         return new ApiResponse(HttpStatus.OK, MESSAGES.MEETING_FOUND, responseData);
     }
 
-    // --- 5. UPDATE STATUS ---
     async updateStatus(botId: string, status: string) {
-        await this.supabase.from('meetings').update({ status }).eq('bot_id', botId);
-    }
-
-    // --- 6. SAVE RECORDING URL ---
-    async saveRecordingUrl(botId: string, url: string) {
-        const { error } = await this.supabase.from('meetings').update({ video_recording_url: url, audio_recording_url: url }).eq('bot_id', botId);
-        if (error) this.logger.error(`Failed to save recording URL: ${error.message}`);
-        else this.logger.log(`🎥 Recording URL saved for bot ${botId}`);
-    }
+    const { error } = await this.supabase
+        .from('meetings')
+        .update({ status, updated_at: new Date() })
+        .eq('bot_id', botId);
+        
+    if (error) this.logger.error(`❌ Failed to update status: ${error.message}`);
+    else this.logger.log(`✅ Meeting ${botId} status updated to: ${status}`);
+}
 // --- 7. SEARCH PAST MEETINGS (Using a Robust PostgreSQL Function) ---
     async findRelevantMeeting(userId: string, query: string): Promise<any | null> {
         this.logger.log(`Performing robust search for: "${query}"`);

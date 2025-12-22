@@ -11,6 +11,7 @@ import { MeetingsModule } from './meetings/meetings.module';
 import { TranscriptionModule } from './transcription/transcription.module';
 import { AiModule } from './modules/ai/ai.module';
 import { CalendarScheduler } from './common/scheduler/calendar.scheduler';
+import { JiraModule } from './modules/jira/jira.module';
 
 @Module({
   imports: [
@@ -33,6 +34,7 @@ import { CalendarScheduler } from './common/scheduler/calendar.scheduler';
     MeetingsModule,
     TranscriptionModule,
     AiModule,
+    JiraModule,
   ],
   controllers: [AppController],
   providers: [

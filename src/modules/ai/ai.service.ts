@@ -8,8 +8,9 @@ import { MeetingsService } from '../../meetings/meetings.service';
 export interface MeetingAnalysis {
     summary: string;
     key_decisions: string[];
-    action_items: string[];
+    action_items: any[];
     roi_score: number;
+    timeline: any[]; 
 }
 
 @Injectable()
@@ -86,12 +87,24 @@ export class AiService {
         }
     }
 
-    async analyzeTranscript(transcript: string | any): Promise<MeetingAnalysis> {
+    // UPDATED: analyzeTranscript now accepts projects for intelligent routing
+    async analyzeTranscript(transcript: any, availableProjects: any[], defaultProject: string): Promise<MeetingAnalysis> {
         const text = this.formatTranscript(transcript);
         if (!text || text.length < 50) return this.getEmptyAnalysis();
+
+        // 1. Prepare project list string for the AI
+        const projectListString = availableProjects.length > 0 
+            ? availableProjects.map(p => `- ${p.key}: ${p.name}`).join('\n')
+            : `None found. Use the default: ${defaultProject}`;
+
+        // 2. Prepare the prompt with dynamic data
+        const systemPrompt = PROMPTS.ANALYSIS
+            .replace('{projectList}', projectListString)
+            .replace('{defaultProject}', defaultProject);
+
         try {
             const completion = await this.openai.chat.completions.create({
-                messages: [ { role: 'system', content: PROMPTS.ANALYSIS }, { role: 'user', content: `Analyze this transcript:\n\n${text.substring(0, 30000)}` }],
+                messages: [ { role: 'system', content: systemPrompt }, { role: 'user', content: `Analyze this transcript:\n\n${text.substring(0, 30000)}` }],
                 model: 'gpt-4o-mini', response_format: { type: 'json_object' },
             });
             const content = completion.choices[0].message.content;
@@ -112,6 +125,12 @@ export class AiService {
     }
 
     private getEmptyAnalysis(): MeetingAnalysis {
-        return { summary: 'Analysis failed or transcript too short.', key_decisions: [], action_items: [], roi_score: 0 };
+        return { 
+            summary: 'Analysis failed or transcript too short.', 
+            key_decisions: [], 
+            action_items: [], 
+            roi_score: 0,
+            timeline: [] 
+        };
     }
 }
