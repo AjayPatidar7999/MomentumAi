@@ -6,11 +6,13 @@ import { PROMPTS } from './prompts';
 import { MeetingsService } from '../../meetings/meetings.service';
 
 export interface MeetingAnalysis {
+    meeting_title: string;
     summary: string;
     key_decisions: string[];
     action_items: any[];
     roi_score: number;
-    timeline: any[]; 
+    timeline: any[];
+    speaker_contribution: any[];
 }
 
 @Injectable()
@@ -30,9 +32,7 @@ export class AiService {
         this.openai = new OpenAI({ apiKey: apiKey || 'dummy-key' });
     }
 
-    async handleStatefulChat(
-        userId: string, question: string, sessionId?: string, context: { meetingId?: string; searchQuery?: string } = {}
-    ) {
+    async handleStatefulChat(userId: string, question: string, sessionId?: string, context: { meetingId?: string; searchQuery?: string } = {}) {
         let history: any[] = [];
         let currentSessionId = sessionId;
         let meetingContext: any = null;
@@ -52,13 +52,11 @@ export class AiService {
             meetingContext = await this.meetingsService.findRelevantMeeting(userId, context.searchQuery);
         }
 
-        if (!meetingContext) {
-            return { answer: "I couldn't find a relevant meeting for that topic.", sessionId: currentSessionId };
-        }
+        if (!meetingContext) return { answer: "I couldn't find a relevant meeting for that topic.", sessionId: currentSessionId };
         
         const rawTranscript = meetingContext.transcript.raw || meetingContext.transcript.text;
         const formattedTranscript = this.formatTranscript(rawTranscript);
-        const meetingSummary = meetingContext.analytics.summary;
+        const meetingSummary = meetingContext.analytics?.summary || meetingContext.summary;
         
         const promptTemplate = context.searchQuery ? PROMPTS.SEARCH : PROMPTS.CHAT;
         const systemPrompt = promptTemplate
@@ -97,8 +95,7 @@ export class AiService {
                 response_format: { type: 'json_object' },
             });
             const content = completion.choices[0].message.content;
-            if (!content) throw new Error('Empty response from OpenAI');
-            return JSON.parse(content) as MeetingAnalysis;
+            return JSON.parse(content || '{}') as MeetingAnalysis;
         } catch (error) {
             this.logger.error(`AI Analysis failed: ${error.message}`);
             return this.getEmptyAnalysis();
@@ -108,18 +105,20 @@ export class AiService {
     private formatTranscript(transcript: any): string {
         if (typeof transcript === 'string') return transcript;
         if (Array.isArray(transcript)) {
-            return transcript.map((t: any) => `[${t.speaker || "Speaker"}]: ${t.words?.map((w: any) => w.text).join(' ') || t.text}`).join('\n');
+            return transcript.map((t: any) => `[${t.speaker || t.participant?.name || "Speaker"}]: ${t.words?.map((w: any) => w.text).join(' ') || t.text}`).join('\n');
         }
         return JSON.stringify(transcript);
     }
 
     private getEmptyAnalysis(): MeetingAnalysis {
         return { 
+            meeting_title: 'Untitled Meeting', 
             summary: 'Analysis failed or transcript too short.', 
             key_decisions: [], 
             action_items: [], 
             roi_score: 0,
-            timeline: [] 
+            timeline: [],
+            speaker_contribution: []
         };
     }
 }

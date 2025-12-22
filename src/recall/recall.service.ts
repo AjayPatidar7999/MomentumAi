@@ -30,8 +30,7 @@ export class RecallService {
                             }
                         }
                     },
-                    // video: { enabled: true },
-                    // audio: { enabled: true }
+                    
                 }
             });
             return response.data;
@@ -73,18 +72,34 @@ export class RecallService {
         }
     }
 
-    async getTranscriptFromId(transcriptId: string) {
-        try {
-            // 1. Get download URL
-            const response = await this.axiosClient.get(`/transcript/${transcriptId}/`);
-            const downloadUrl = response.data.data.download_url;
+async getTranscriptFromId(transcriptId: string) {
+    try {
+        // 1. Get the download URL from Recall
+        const response = await this.axiosClient.get(`/transcript/${transcriptId}/`);
+        const downloadUrl = response.data.data?.download_url || response.data.download_url;
+        
+        if (!downloadUrl) throw new Error('Download URL not found in Recall response');
 
-            // 2. Download JSON
-            const transcriptResponse = await axios.get(downloadUrl);
-            return transcriptResponse.data;
-        } catch (error) {
-            this.logger.error(`Failed to get transcript from ID: ${error.message}`, error.response?.data);
-            throw error;
+        // 2.Download with 3 Retries
+        let attempts = 0;
+        const maxAttempts = 3;
+
+        while (attempts < maxAttempts) {
+            try {
+                this.logger.log(`📥 Downloading transcript (Attempt ${attempts + 1})...`);
+                const transcriptResponse = await axios.get(downloadUrl, { timeout: 10000 });
+                return transcriptResponse.data;
+            } catch (err) {
+                attempts++;
+                if (attempts >= maxAttempts) throw err; // Final fail
+                this.logger.warn(`⚠️ Network glitch, retrying in 2s...`);
+                await new Promise(res => setTimeout(res, 2000));
+            }
         }
+    } catch (error) {
+        const errorDetail = error.response?.data ? JSON.stringify(error.response.data) : error.message;
+        this.logger.error(`❌ RecallService Failure: ${errorDetail}`);
+        throw new Error(errorDetail);
     }
+}
 }

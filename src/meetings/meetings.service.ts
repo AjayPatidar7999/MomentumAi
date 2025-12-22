@@ -17,7 +17,6 @@ export class MeetingsService {
         private readonly aiService: AiService,
     ) { }
 
-    // --- 1. GET DASHBOARD STATS ---
     async getDashboardStats(userId: string): Promise<ApiResponse<DashboardStatsDto>> {
         const { count: total } = await this.supabase.from('meetings').select('*', { count: 'exact', head: true }).eq('user_id', userId);
         const { count: completed } = await this.supabase.from('meetings').select('*', { count: 'exact', head: true }).eq('user_id', userId).eq('status', 'completed');
@@ -89,7 +88,6 @@ export class MeetingsService {
         }
     }
 
-    // --- 3. GET ALL MEETINGS ---
     async getMeetings(userId: string, filterDto: GetMeetingsFilterDto): Promise<ApiResponse<any[]>> {
         const { status, page = 1, limit = 10 } = filterDto;
         const from = (page - 1) * limit;
@@ -98,68 +96,34 @@ export class MeetingsService {
         if (status) query = query.eq('status', status);
         const { data, error, count } = await query;
         if (error) throw new Error(error.message);
-        return new ApiResponse(HttpStatus.OK, MESSAGES.MEETINGS_FOUND, data, {
-            page, limit, totalItems: count || 0, totalPages: Math.ceil((count || 0) / limit),
-        });
+        return new ApiResponse(HttpStatus.OK, MESSAGES.MEETINGS_FOUND, data, { page, limit, totalItems: count || 0, totalPages: Math.ceil((count || 0) / limit) });
     }
 
-    // --- 4. GET MEETING BY ID (With Readable Transcript) ---
     async getMeetingById(userId: string, id: string): Promise<ApiResponse<any>> {
         const { data: meeting, error: meetingError } = await this.supabase.from('meetings').select('*').eq('id', id).eq('user_id', userId).single();
-        if (meetingError || !meeting) {
-            if (meetingError?.code === 'PGRST116') throw new NotFoundException(`Meeting not found`);
-            throw new Error(meetingError?.message);
-        }
+        if (meetingError || !meeting) throw new NotFoundException(`Meeting not found`);
+
         const { data: transcriptData } = await this.supabase.from('transcripts').select('content').eq('meeting_id', id).single();
         let readableTranscript = "No transcript available yet.";
         let rawContent = transcriptData?.content;
-        if (rawContent) {
-            if (Array.isArray(rawContent)) {
-                readableTranscript = rawContent.map((segment: any) => `[${segment.speaker || "Unknown"}]: ${segment.words?.map((w: any) => w.text).join(' ') || segment.text}`).join('\n');
-            } else if (typeof rawContent === 'string') {
-                readableTranscript = rawContent;
-            }
+        if (Array.isArray(rawContent)) {
+            readableTranscript = rawContent.map((s: any) => `[${s.speaker || s.participant?.name || "Unknown"}]: ${s.text || ''}`).join('\n');
         }
-        const responseData = {
-            id: meeting.id, status: meeting.status, meetingUrl: meeting.meeting_url, createdAt: meeting.created_at, botId: meeting.bot_id,
-            analytics: { summary: meeting.summary || "Pending...", roiScore: meeting.roi_score || 0, keyDecisions: meeting.key_decisions || [], actionItems: meeting.action_items || [] },
-            transcript: { text: readableTranscript, raw: rawContent },
-            recording: { video: meeting.video_recording_url, audio: meeting.audio_recording_url }
-        };
-        return new ApiResponse(HttpStatus.OK, MESSAGES.MEETING_FOUND, responseData);
+        return new ApiResponse(HttpStatus.OK, MESSAGES.MEETING_FOUND, { ...meeting, transcript: { text: readableTranscript, raw: rawContent } });
     }
 
     async updateStatus(botId: string, status: string) {
-        const { error } = await this.supabase
-            .from('meetings')
-            .update({ status, updated_at: new Date() })
-            .eq('bot_id', botId);
-
-        if (error) this.logger.error(`❌ Failed to update status: ${error.message}`);
-        else this.logger.log(`✅ Meeting ${botId} status updated to: ${status}`);
+        await this.supabase.from('meetings').update({ status, updated_at: new Date() }).eq('bot_id', botId);
     }
 
-    // --- 7. SEARCH PAST MEETINGS (Using a Robust PostgreSQL Function) ---
     async findRelevantMeeting(userId: string, query: string): Promise<any | null> {
-        this.logger.log(`Performing robust search for: "${query}"`);
-
-        // Call the new database function with the full user query
-        const { data: meetings, error } = await this.supabase
-            .rpc('search_meetings_robust', {
-                p_user_id: userId,
-                p_query: query
-            });
-
-        if (error || !meetings || meetings.length === 0) {
-            if (error) this.logger.error(`Robust RPC search failed: ${error.message}`);
-            return null;
-        }
-
-        // The function returns the best match first
-        const mostRelevantMeetingId = meetings[0].id;
-        this.logger.log(`Found most relevant meeting via robust RPC: ${mostRelevantMeetingId}`);
-
-        const meetingDetails = await this.getMeetingById(userId, mostRelevantMeetingId);
+        const { data: meetings, error } = await this.supabase.rpc('search_meetings_robust', { p_user_id: userId, p_query: query });
+        if (error || !meetings || meetings.length === 0) return null;
+        const meetingDetails = await this.getMeetingById(userId, meetings[0].id);
         return meetingDetails.data;
+    }
+
+    async getMeetingByBotId(botId: string) {
+        return this.supabase.from('meetings').select('*').eq('bot_id', botId).single();
     }
 }
