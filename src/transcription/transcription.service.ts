@@ -22,7 +22,7 @@ export class TranscriptionService {
         this.logger.log(`🚀 STARTING Production Automation for Bot: ${botId}`);
 
         try {
-            // 1. Get Meeting & User Settings
+            // 1. Get Meeting & User Settings (To check forJira preference)
             const { data: meeting, error: mErr } = await this.supabase
                 .from('meetings')
                 .select('id, user_id, users(jira_project_key)')
@@ -34,82 +34,72 @@ export class TranscriptionService {
                 return;
             }
 
-            const userDefaultProject = (meeting as any).users?.jira_project_key || 'SCRUM';
+            // Target the manually selected project from user settings
+            const projectKey = (meeting as any).users?.jira_project_key;
 
-            // 2. Fetch all available projects from this user's Jira account for intelligent routing
-            this.logger.log(`🔍 Fetching available Jira projects for routing...`);
-            const availableProjects = await this.jiraService.getProjects();
-
-            // 3. Get Transcript Data
+            // 2. Get Transcript Data (Check DB first)
             let transcriptData;
             const { data: local } = await this.supabase.from('transcripts').select('content').eq('meeting_id', meeting.id).single();
             transcriptData = local?.content || await this.recallService.getTranscriptFromId(transcriptId);
 
-            // --- ⏱️ CALCULATE MEETING DURATION ---
+            // --- CALCULATE MEETING DURATION ---
             let durationDisplay = "0m 0s";
             if (Array.isArray(transcriptData) && transcriptData.length > 0) {
-                const firstSeg = transcriptData[0];
-                const lastSeg = transcriptData[transcriptData.length - 1];
+                const first = transcriptData[0];
+                const last = transcriptData[transcriptData.length - 1];
                 
-                const start = firstSeg.words?.[0]?.start_timestamp?.relative || firstSeg.start_time || 0;
-                const end = lastSeg.words?.length > 0 
-                    ? lastSeg.words[lastSeg.words.length - 1]?.end_timestamp?.relative 
-                    : (lastSeg.end_time || 0);
+                const start = first.words?.[0]?.start_timestamp?.relative || first.start_time || 0;
+                const endTime = last.words?.length > 0 
+                    ? last.words[last.words.length - 1]?.end_timestamp?.relative 
+                    : (last.end_time || 0);
 
-                const totalSeconds = Math.round(Number(end) - Number(start));
+                const totalSeconds = Math.round(Number(endTime) - Number(start));
                 const mins = Math.floor(Math.max(0, totalSeconds) / 60);
                 const secs = Math.max(0, totalSeconds) % 60;
                 durationDisplay = `${mins}m ${secs}s`;
             }
 
-            // 4. AI Analysis (Now passing projects so AI can choose)
-            this.logger.log(`🧠 AI is intelligently routing tasks to correct projects...`);
-            const aiResult = await this.aiService.analyzeTranscript(transcriptData, availableProjects, userDefaultProject);
+            // 3. AI Analysis
+            this.logger.log(`🧠 AI is analyzing transcript...`);
+            const aiResult = await this.aiService.analyzeTranscript(transcriptData);
             
-            // 5. Multi-Project Jira Ticket Loop
             const jiraTickets: any[] = [];
             const actionItems = (aiResult.action_items || []) as any[];
 
-            if (actionItems.length > 0) {
-                this.logger.log(`🔨 Creating ${actionItems.length} tickets across different projects...`);
+            //Only create tickets IF projectKey exists
+            if (projectKey && actionItems.length > 0) {
+                this.logger.log(`🔨 Strict project [${projectKey}] found. Creating tickets...`);
                 
                 for (const item of actionItems) {
                     try {
                         const isObject = typeof item === 'object' && item !== null;
-                        
-                        // Decision Logic: Use AI's suggested project, or fallback to User Default
-                        const targetProjectKey = isObject && item.target_project_key 
-                            ? item.target_project_key 
-                            : userDefaultProject;
-
                         const taskDescription = isObject ? item.task : item;
+                        
                         const summary = isObject && item.jira_summary ? item.jira_summary : `[Momentum] ${taskDescription}`;
                         const description = isObject && item.jira_description ? item.jira_description : taskDescription;
-                        const owner = isObject ? item.owner : 'Unspecified';
+                        const owner = isObject ? item.owner : 'Unassigned';
 
                         if (!taskDescription) continue;
 
                         const ticket = await this.jiraService.createIssue(
-                            targetProjectKey,
+                            projectKey, 
                             String(summary).substring(0, 80), 
                             `Owner: ${owner}\n\n${description}\n\nAutomated by Momentum.ai`
                         );
                         
                         if (ticket) {
-                            jiraTickets.push({ 
-                                key: ticket.key, 
-                                url: ticket.url,
-                                project: targetProjectKey // Track which project it went to
-                            });
-                            this.logger.log(`✅ Created ${ticket.key} in project [${targetProjectKey}]`);
+                            jiraTickets.push({ key: ticket.key, url: ticket.url });
+                            this.logger.log(`✅ Ticket ${ticket.key} created in project [${projectKey}]`);
                         }
                     } catch (e) {
-                        this.logger.error(`❌ Jira failure for an item: ${e.message}`);
+                        this.logger.error(`❌ Jira failure in project ${projectKey}: ${e.message}`);
                     }
                 }
+            } else {
+                this.logger.warn(`⚠️ Jira tickets skipped: ${!projectKey ? 'No project selected in settings.' : 'No tasks found.'}`);
             }
 
-            // 6. Update Meeting Record
+            // 5. Update Meeting Record
             await this.supabase.from('meetings').update({ 
                 status: 'completed',
                 summary: aiResult.summary,
@@ -121,7 +111,7 @@ export class TranscriptionService {
                 timeline: aiResult.timeline || []
             }).eq('id', meeting.id);
 
-            this.logger.log(`✅ SUCCESS! Meeting finalized with ${jiraTickets.length} tickets in various projects.`);
+            this.logger.log(`✅ SUCCESS! Finalized meeting ${meeting.id}. Duration: ${durationDisplay}`);
 
         } catch (error) {
             this.logger.error(`💥 FATAL ERROR in saveTranscript: ${error.message}`);
