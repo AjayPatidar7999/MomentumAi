@@ -98,6 +98,10 @@ export class TranscriptionService {
             const aiResult = await this.aiService.analyzeTranscript(transcriptData);
             const jiraTickets: any[] = [];
             const actionItems = (aiResult.action_items || []) as any[];
+
+            // DISABLE automatic Jira ticket creation for now.
+            // Tickets will be created manually by the user from the UI.
+            /*
             if (projectKey && actionItems.length > 0) {
                 this.logger.log(`🔨 Strict project [${projectKey}] found. Creating tickets...`);
 
@@ -128,6 +132,7 @@ export class TranscriptionService {
                     }
                 }
             }
+            */
 
             // 5. Update Meeting Record
             await this.supabase.from('meetings').update({

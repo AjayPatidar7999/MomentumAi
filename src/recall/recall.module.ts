@@ -5,16 +5,15 @@ import { ConfigModule } from '@nestjs/config';
 import { HttpModule } from '@nestjs/axios';
 import { SupabaseModule } from '../common/supabase/supabase.module';
 import { MeetingsModule } from '../meetings/meetings.module';
-import { BullModule } from '@nestjs/bull';
+import { SqsModule } from '../common/sqs/sqs.module';
+
 
 @Module({
   imports: [
     ConfigModule,
     HttpModule,
     SupabaseModule,
-    BullModule.registerQueue({
-      name: 'transcription',
-    }),
+    SqsModule,
     forwardRef(() => MeetingsModule),
   ],
   providers: [RecallService],

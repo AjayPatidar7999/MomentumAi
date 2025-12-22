@@ -12,8 +12,8 @@ export const PROMPTS = {
                 { 
                   "task": "The specific task description", 
                   "owner": "Name of person assigned (Use 'Unassigned' if unknown)",
-                  "jira_summary": "A short, professional title for a Jira ticket (max 60 chars)",
-                  "jira_description": "A detailed description for the Jira ticket including context from the meeting"
+                  "summary": "A short, professional title for a Jira ticket (max 60 chars)",
+                  "description": "A detailed description for the Jira ticket including context from the meeting"
                 }
             ],
             "speaker_contribution": [
