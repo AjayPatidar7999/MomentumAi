@@ -47,10 +47,10 @@ export class TranscriptionService {
             if (Array.isArray(transcriptData) && transcriptData.length > 0) {
                 const first = transcriptData[0];
                 const last = transcriptData[transcriptData.length - 1];
-                
+
                 const start = first.words?.[0]?.start_timestamp?.relative || first.start_time || 0;
-                const endTime = last.words?.length > 0 
-                    ? last.words[last.words.length - 1]?.end_timestamp?.relative 
+                const endTime = last.words?.length > 0
+                    ? last.words[last.words.length - 1]?.end_timestamp?.relative
                     : (last.end_time || 0);
 
                 const totalSeconds = Math.round(Number(endTime) - Number(start));
@@ -62,19 +62,19 @@ export class TranscriptionService {
             // 3. AI Analysis
             this.logger.log(`🧠 AI is analyzing transcript...`);
             const aiResult = await this.aiService.analyzeTranscript(transcriptData);
-            
+
             const jiraTickets: any[] = [];
             const actionItems = (aiResult.action_items || []) as any[];
 
             //Only create tickets IF projectKey exists
             if (projectKey && actionItems.length > 0) {
                 this.logger.log(`🔨 Strict project [${projectKey}] found. Creating tickets...`);
-                
+
                 for (const item of actionItems) {
                     try {
                         const isObject = typeof item === 'object' && item !== null;
                         const taskDescription = isObject ? item.task : item;
-                        
+
                         const summary = isObject && item.jira_summary ? item.jira_summary : `[Momentum] ${taskDescription}`;
                         const description = isObject && item.jira_description ? item.jira_description : taskDescription;
                         const owner = isObject ? item.owner : 'Unassigned';
@@ -82,11 +82,12 @@ export class TranscriptionService {
                         if (!taskDescription) continue;
 
                         const ticket = await this.jiraService.createIssue(
-                            projectKey, 
-                            String(summary).substring(0, 80), 
+                            meeting.user_id,
+                            projectKey,
+                            String(summary).substring(0, 80),
                             `Owner: ${owner}\n\n${description}\n\nAutomated by Momentum.ai`
                         );
-                        
+
                         if (ticket) {
                             jiraTickets.push({ key: ticket.key, url: ticket.url });
                             this.logger.log(`✅ Ticket ${ticket.key} created in project [${projectKey}]`);
@@ -100,7 +101,7 @@ export class TranscriptionService {
             }
 
             // 5. Update Meeting Record
-            await this.supabase.from('meetings').update({ 
+            await this.supabase.from('meetings').update({
                 status: 'completed',
                 summary: aiResult.summary,
                 roi_score: aiResult.roi_score,

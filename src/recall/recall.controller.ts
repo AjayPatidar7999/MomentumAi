@@ -5,7 +5,7 @@ import { Queue } from 'bull';
 import { MeetingsService } from '../meetings/meetings.service';
 import { ApiTags, ApiOperation, ApiBody } from '@nestjs/swagger';
 
-@ApiTags('recall')
+@ApiTags('Recall')
 @Controller('recall')
 export class RecallController {
     private readonly logger = new Logger(RecallController.name);
@@ -39,7 +39,7 @@ export class RecallController {
         }
 
         this.logger.log(`📥 Received Webhook Event: ${body.event}`);
-        
+
         // 2. Safely extract Bot ID from different possible Recall payload structures
         const botId = body.data?.bot_id || body.data?.bot?.id;
         if (!botId) {
@@ -65,13 +65,13 @@ export class RecallController {
                 const transcriptId = body.data?.transcript?.id;
                 if (transcriptId) {
                     this.logger.log(`📝 Transcript ready for bot ${botId}. Adding to Redis queue...`);
-                    
+
                     // This triggers the TranscriptionProcessor (AI + Jira)
-                    await this.transcriptionQueue.add('save-transcript', { 
-                        botId, 
-                        transcriptId 
+                    await this.transcriptionQueue.add('save-transcript', {
+                        botId,
+                        transcriptId
                     });
-                    
+
                     this.logger.log(`✅ Job added to Bull queue successfully.`);
                 } else {
                     this.logger.error(`❌ transcript.done received but transcriptId is missing.`);

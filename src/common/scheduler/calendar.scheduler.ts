@@ -3,6 +3,8 @@ import { Cron, CronExpression } from '@nestjs/schedule';
 import { UsersService } from '../../modules/users/users.service';
 import { MeetingsService } from '../../meetings/meetings.service';
 import { SupabaseClient } from '@supabase/supabase-js';
+import { SqsService } from '../sqs/sqs.service';
+import { ConfigService } from '@nestjs/config';
 
 @Injectable()
 export class CalendarScheduler {
@@ -11,95 +13,100 @@ export class CalendarScheduler {
     constructor(
         private readonly usersService: UsersService,
         private readonly meetingsService: MeetingsService,
+        private readonly sqsService: SqsService,
+        private readonly configService: ConfigService,
         @Inject('SUPABASE_ADMIN_CLIENT') private readonly supabase: SupabaseClient,
     ) { }
 
-    // Syncs Google -> DB (Runs every 15 mins at the 30-second mark)
-    @Cron('30 */15 * * * *') //Offset by 30 seconds
+    // Syncs Google -> DB (Runs every 5 mins at the 30-second mark to prevent overload)
+    @Cron('30 */5 * * * *')
     async syncCalendars() {
-        if (!this.supabase) {
-            this.logger.warn('[Sync Job] Supabase client not initialized, skipping.');
-            return;
-        }
-        this.logger.log('🔄 [Sync Job] Starting...');
+        if (!this.supabase) return;
+        this.logger.log('🔄 [Sync Job] Starting batch sync via SQS...');
 
         try {
             const { data: users, error } = await this.supabase
                 .from('users')
-                .select('id, email')
+                .select('id')
                 .not('google_refresh_token', 'is', null);
 
-            if (error) {
-                this.logger.error(`[Sync Job] Failed to fetch users: ${error.message}`);
+            if (error || !users || users.length === 0) {
+                this.logger.warn(`[Sync Job] Skipped: ${error ? error.message : 'No users'}`);
                 return;
             }
 
-            if (!users || users.length === 0) {
-                this.logger.log('[Sync Job] No users with Google connection to sync.');
-                this.logger.log('✅ [Sync Job] Completed.');
+            const queueUrl = this.configService.get<string>('SQS_QUEUE_URL');
+            if (!queueUrl) {
+                this.logger.error('[Sync Job] SQS_QUEUE_URL not configured!');
                 return;
             }
 
-            this.logger.log(`[Sync Job] Found ${users.length} user(s) to sync.`);
-            for (const user of users) {
-                try {
-                    await this.usersService.syncCalendarEvents(user.id);
-                } catch (syncError) {
-                    this.logger.error(`[Sync Job] Error syncing for user ${user.id} (${user.email}): ${syncError.message}`);
-                }
-            }
+            this.logger.log(`[Sync Job] Dispatching ${users.length} user sync jobs...`);
+
+            // Dispatch jobs in parallel (or batch if needed)
+            await Promise.all(users.map(user =>
+                this.sqsService.sendMessage(queueUrl, {
+                    type: 'SYNC_CALENDAR',
+                    userId: user.id
+                })
+            ));
+
+            this.logger.log(`✅ [Sync Job] Dispatched ${users.length} jobs.`);
         } catch (err) {
             this.logger.error(`[Sync Job] FATAL CRASH: ${err.message}`);
         }
-        this.logger.log('✅ [Sync Job] Completed.');
     }
 
     //Launches Bot from DB (Runs every min at the 0-second mark)
     @Cron(CronExpression.EVERY_MINUTE)
     async checkUpcomingMeetings() {
-        if (!this.supabase) {
-            this.logger.warn('[Launcher Job] Supabase client not initialized, skipping.');
-            return;
-        }
+        if (!this.supabase) return;
         this.logger.log('🚀 [Launcher Job] Checking for meetings starting soon...');
 
         const now = new Date();
         const fiveMinutesLater = new Date(now.getTime() + 5 * 60000);
 
-        // Check the local `calendar_events` table
+        // Check local `calendar_events` table for upcoming meetings
         const { data: events, error } = await this.supabase
             .from('calendar_events')
             .select('*')
             .gt('start_time', now.toISOString())
             .lte('start_time', fiveMinutesLater.toISOString());
 
-        if (error) {
-            this.logger.error(`[Launcher Job] Error fetching events: ${error.message}`);
-            return;
-        }
-
-        if (!events || events.length === 0) {
-            this.logger.log('🚀 [Launcher Job] No meetings to launch.');
-            return;
-        }
+        if (error || !events || events.length === 0) return;
 
         for (const event of events) {
             try {
-                // Check if a bot for this meeting already exists in the `meetings` table
-                const { data: existing } = await this.supabase
+                // ROBUST LOCKING: Check by google_event_id (Primary) OR meet_link (Fallback)
+                let query = this.supabase
                     .from('meetings')
                     .select('id')
-                    .eq('meeting_url', event.meet_link)
-                    .single();
+
+                if (event.google_event_id) {
+                    query = query.eq('google_event_id', event.google_event_id);
+                } else {
+                    query = query.eq('meeting_url', event.meet_link)
+                        .gt('created_at', new Date(now.getTime() - 24 * 60 * 60 * 1000).toISOString()); // Only check recent meetings if using URL
+                }
+
+                const { data: existing } = await query.single();
 
                 if (!existing) {
-                    this.logger.log(`✅ LAUNCHING BOT for user ${event.user_id} -> "${event.summary}"`);
-                    await this.meetingsService.createMeeting(event.user_id, event.meet_link);
+                    this.logger.log(`✅ LAUNCHING BOT: ${event.summary} (${event.meet_link})`);
+
+                    // Pass google_event_id to atomic createMeeting
+                    await this.meetingsService.createMeeting(
+                        event.user_id,
+                        event.meet_link,
+                        undefined, // userName (let service fetch it)
+                        event.google_event_id
+                    );
+
                 } else {
-                     this.logger.log(`[Launcher Job] Bot already exists for "${event.summary}", skipping.`);
+                    this.logger.log(`[Launcher Job] Bot already exists for ${event.google_event_id || event.meet_link}, skipping.`);
                 }
             } catch (err) {
-                this.logger.warn(`[Launcher Job] Could not launch bot for event ${event.id}: ${err.message}`);
+                this.logger.warn(`[Launcher Job] Failed for event ${event.id}: ${err.message}`);
             }
         }
     }

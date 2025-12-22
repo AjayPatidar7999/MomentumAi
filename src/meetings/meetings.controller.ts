@@ -6,7 +6,7 @@ import { GetMeetingsFilterDto } from './dto/get-meetings-filter.dto';
 import { ApiResponse } from '../common/dto/api-response.dto';
 import { DashboardStatsDto } from './dto/dashboard-stats.dto';
 
-@ApiTags('meetings')
+@ApiTags('Meetings')
 @ApiBearerAuth()
 @UseGuards(SupabaseAuthGuard)
 @Controller('meetings')
@@ -18,7 +18,10 @@ export class MeetingsController {
     @ApiBody({ schema: { type: 'object', properties: { meetingUrl: { type: 'string' } } } })
     async createMeeting(@Req() req: any, @Body('meetingUrl') meetingUrl: string): Promise<ApiResponse<any>> {
         const userId = req.user.sub || req.user.id;
-        return this.meetingsService.createMeeting(userId, meetingUrl);
+        const meta = req.user.user_metadata;
+        const userName = meta?.full_name || meta?.name || meta?.display_name || req.user.email?.split('@')[0];
+
+        return this.meetingsService.createMeeting(userId, meetingUrl, userName);
     }
 
     @Get('stats')

@@ -14,7 +14,7 @@ export class MeetingsService {
     constructor(
         @Inject('SUPABASE_ADMIN_CLIENT') private readonly supabase: SupabaseClient,
         @Inject(forwardRef(() => RecallService)) private readonly recallService: RecallService,
-        private readonly aiService: AiService, //
+        private readonly aiService: AiService,
     ) { }
 
     // --- 1. GET DASHBOARD STATS ---
@@ -31,17 +31,53 @@ export class MeetingsService {
     }
 
     // --- 2. CREATE MEETING (Updated for Robustness) ---
-    async createMeeting(userId: string, meetingUrl: string): Promise<ApiResponse<any>> {
+    async createMeeting(userId: string, meetingUrl: string, userName?: string, googleEventId?: string, startTime?: Date, endTime?: Date): Promise<ApiResponse<any>> {
         this.logger.log(`Creating meeting for user ${userId} with URL ${meetingUrl}`);
         try {
-            const bot = await this.recallService.createBot(meetingUrl, 'Momentum Bot');
+            let botName = 'Momentum Assistant';
+            if (userName) botName = `${userName}'s Momentum Assistant`;
+
+            // 1. Fetch User Profile for Bot Naming (Only if name not provided)
+            if (!userName) {
+                const { data: user } = await this.supabase
+                    .from('users')
+                    .select('display_name, email')
+                    .eq('id', userId)
+                    .single();
+
+                if (user) {
+                    const name = user.display_name || user.email?.split('@')[0];
+                    if (name) {
+                        botName = `${name}'s Momentum Assistant`;
+                    }
+                }
+            }
+
+            const bot = await this.recallService.createBot(meetingUrl, botName);
             this.logger.log(`Bot created in Recall: ${bot.id}`);
+
+            const insertData: any = {
+                user_id: userId,
+                meeting_url: meetingUrl,
+                bot_id: bot.id,
+                recall_id: bot.id,
+                status: 'scheduled',
+                summary: null,
+                roi_score: 0,
+                key_decisions: [],
+                action_items: []
+            };
+
+            if (googleEventId) insertData.google_event_id = googleEventId;
+            if (startTime) insertData.start_time = startTime;
+            if (endTime) insertData.end_time = endTime;
+
             const { data, error } = await this.supabase
                 .from('meetings')
-                .insert({
-                    user_id: userId, meeting_url: meetingUrl, bot_id: bot.id, recall_id: bot.id, status: 'scheduled',
-                    summary: null, roi_score: 0, key_decisions: [], action_items: []
-                }).select().single();
+                .insert(insertData)
+                .select()
+                .single();
+
             if (error) {
                 this.logger.error(`❌ DB Insert Failed: ${error.message} (Code: ${error.code})`);
                 throw new Error(`Database Error: ${error.message}`);
@@ -94,15 +130,16 @@ export class MeetingsService {
     }
 
     async updateStatus(botId: string, status: string) {
-    const { error } = await this.supabase
-        .from('meetings')
-        .update({ status, updated_at: new Date() })
-        .eq('bot_id', botId);
-        
-    if (error) this.logger.error(`❌ Failed to update status: ${error.message}`);
-    else this.logger.log(`✅ Meeting ${botId} status updated to: ${status}`);
-}
-// --- 7. SEARCH PAST MEETINGS (Using a Robust PostgreSQL Function) ---
+        const { error } = await this.supabase
+            .from('meetings')
+            .update({ status, updated_at: new Date() })
+            .eq('bot_id', botId);
+
+        if (error) this.logger.error(`❌ Failed to update status: ${error.message}`);
+        else this.logger.log(`✅ Meeting ${botId} status updated to: ${status}`);
+    }
+
+    // --- 7. SEARCH PAST MEETINGS (Using a Robust PostgreSQL Function) ---
     async findRelevantMeeting(userId: string, query: string): Promise<any | null> {
         this.logger.log(`Performing robust search for: "${query}"`);
 
@@ -114,7 +151,7 @@ export class MeetingsService {
             });
 
         if (error || !meetings || meetings.length === 0) {
-            if(error) this.logger.error(`Robust RPC search failed: ${error.message}`);
+            if (error) this.logger.error(`Robust RPC search failed: ${error.message}`);
             return null;
         }
 
