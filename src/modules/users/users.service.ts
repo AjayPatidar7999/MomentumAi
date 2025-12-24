@@ -7,6 +7,7 @@ import { UserResponseDto } from './dto/user-response.dto';
 import { LoginResponseDto } from './dto/login-response.dto';
 import { ApiResponse } from '../../common/dto/api-response.dto';
 import { MESSAGES } from '../../common/constants/messages';
+import { EncryptionService } from '../../common/security/encryption.service';
 
 @Injectable()
 export class UsersService {
@@ -14,7 +15,8 @@ export class UsersService {
 
     constructor(
         @Inject('SUPABASE_ADMIN_CLIENT') private readonly supabase: SupabaseClient,
-        private readonly configService: ConfigService, // <--- ADDED INJECTION
+        private readonly configService: ConfigService,
+        private readonly encryptionService: EncryptionService,
     ) { }
 
     private async refreshGoogleToken(userId: string, refreshToken: string) {
@@ -34,10 +36,12 @@ export class UsersService {
 
             const newAccessToken = response.data.access_token;
 
-            // Update the new Access Token in the database
+            // Encrypt the new Access Token before saving
+            const encryptedAccessToken = this.encryptionService.encrypt(newAccessToken);
+
             const { error: dbError } = await this.supabase
                 .from('users')
-                .update({ google_access_token: newAccessToken })
+                .update({ google_access_token: encryptedAccessToken })
                 .eq('id', userId);
 
             if (dbError) {
@@ -122,15 +126,19 @@ export class UsersService {
 
     // 6. Save Google Calendar Token
     async saveGoogleToken(userId: string, accessToken: string, refreshToken?: string) {
-        const updateData: any = { google_access_token: accessToken };
-        if (refreshToken) updateData.google_refresh_token = refreshToken;
+        const updateData: any = {
+            google_access_token: this.encryptionService.encrypt(accessToken)
+        };
+        if (refreshToken) {
+            updateData.google_refresh_token = this.encryptionService.encrypt(refreshToken);
+        }
 
         const { error } = await this.supabase.from('users').update(updateData).eq('id', userId);
         if (error) throw new Error(error.message);
-        return new ApiResponse(HttpStatus.OK, 'Google token saved successfully', null);
+        return new ApiResponse(HttpStatus.OK, 'Google token saved successfully (Encrypted)', null);
     }
 
-    // 7. Fetch Google Calendar Events (Updated to use Refresh)
+    // 7. Fetch Google Calendar Events (Updated to use Refresh & Encryption & Link Extraction)
     async fetchCalendarEvents(userId: string, attemptCount: number = 0) {
         // A. Get Tokens from DB
         const { data: user } = await this.supabase
@@ -143,7 +151,13 @@ export class UsersService {
             throw new Error('Google Calendar not connected (Token missing). Please login again.');
         }
 
-        let currentToken = user.google_access_token;
+        let currentToken: string;
+        try {
+            currentToken = this.encryptionService.decrypt(user.google_access_token);
+        } catch (e) {
+            this.logger.error(`Token decryption failed for user ${userId}: ${e.message}`);
+            throw new Error('Google Token Invalid. Please login again.');
+        }
 
         try {
             // B. Try to call Google API
@@ -157,17 +171,24 @@ export class UsersService {
                 },
             });
 
-            // C. Success
+            // C. Success - Extract Links Logic
             const meetEvents = response.data.items
-                .filter((e: any) => e.hangoutLink)
-                .map((e: any) => ({
-                    id: e.id,
-                    summary: e.summary,
-                    startTime: e.start.dateTime,
-                    endTime: e.end.dateTime,
-                    meetLink: e.hangoutLink,
-                    status: 'upcoming'
-                }));
+                .map((e: any) => {
+                    // Robust Link Extraction: Check hangoutLink, location, and description
+                    const meetLink = e.hangoutLink || this.extractMeetingLink(e.location) || this.extractMeetingLink(e.description);
+
+                    if (!meetLink) return null; // Skip if no link found
+
+                    return {
+                        id: e.id,
+                        summary: e.summary,
+                        startTime: e.start.dateTime,
+                        endTime: e.end.dateTime,
+                        meetLink: meetLink,
+                        status: 'upcoming'
+                    };
+                })
+                .filter((e: any) => e !== null);
 
             return new ApiResponse(HttpStatus.OK, 'Google Meet events fetched successfully', meetEvents);
 
@@ -176,17 +197,33 @@ export class UsersService {
             if (axios.isAxiosError(error) && error.response?.status === 401 && attemptCount === 0 && user.google_refresh_token) {
                 this.logger.warn(`Token expired for user ${userId}. Attempting silent refresh...`);
 
-                // 1. Refresh the token
-                const newToken = await this.refreshGoogleToken(userId, user.google_refresh_token);
+                try {
+                    const decryptedRefreshToken = this.encryptionService.decrypt(user.google_refresh_token);
+                    // 1. Refresh the token
+                    await this.refreshGoogleToken(userId, decryptedRefreshToken);
 
-                // 2. Retry the function with the new token
-                return this.fetchCalendarEvents(userId, 1); // Retry once with the new token
+                    // 2. Retry the function with the new token
+                    return this.fetchCalendarEvents(userId, 1); // Retry once with the new token
+                } catch (refreshErr) {
+                    this.logger.error(`Silent refresh failed: ${refreshErr.message}`);
+                    throw new Error('Google Token Refresh Failed. Please login again.');
+                }
             }
 
             // E. Final failure
             this.logger.error(`Failed to fetch calendar: ${error.message}`);
             throw new Error('Google Token Expired. Please login with Google again.');
         }
+    }
+
+    // Helper to extract meeting links (Zoom, Teams, Meet, etc.)
+    private extractMeetingLink(text: string): string | null {
+        if (!text) return null;
+        // Regex to find common meeting URLs
+        // Looks for zoom.us, teams.microsoft.com, meet.google.com, webex.com
+        const urlRegex = /(https?:\/\/(?:[a-z0-9-]+\.)?(?:zoom\.us|teams\.microsoft\.com|meet\.google\.com|webex\.com)\/[^\s]+)/gi;
+        const match = text.match(urlRegex);
+        return match ? match[0] : null;
     }
 
     async syncCalendarEvents(userId: string) {
@@ -242,7 +279,7 @@ export class UsersService {
         return new ApiResponse(HttpStatus.OK, MESSAGES.USER_FOUND, data as UserResponseDto);
     }
 
-   // --- ADD THIS METHOD TO THE CLASS ---
+    // --- ADD THIS METHOD TO THE CLASS ---
     async updateJiraProject(userId: string, projectKey: string) {
         const { data, error } = await this.supabase
             .from('users')
