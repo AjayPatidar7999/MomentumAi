@@ -77,10 +77,11 @@ export class CalendarScheduler {
 
         for (const event of events) {
             try {
-                // ROBUST LOCKING: Check by google_event_id (Primary) OR meet_link (Fallback)
+                // ROBUST LOCKING: Check by google_event_id (Primary) AND user_id
                 let query = this.supabase
                     .from('meetings')
                     .select('id')
+                    .eq('user_id', event.user_id);
 
                 if (event.google_event_id) {
                     query = query.eq('google_event_id', event.google_event_id);
@@ -89,7 +90,13 @@ export class CalendarScheduler {
                         .gt('created_at', new Date(now.getTime() - 24 * 60 * 60 * 1000).toISOString()); // Only check recent meetings if using URL
                 }
 
-                const { data: existing } = await query.single();
+                // Use .maybeSingle() instead of .single() to handle multiple records gracefully
+                const { data: existing, error: queryError } = await query.maybeSingle();
+
+                if (queryError) {
+                    this.logger.error(`[Launcher Job] Query error for event ${event.google_event_id || event.meet_link}: ${queryError.message}`);
+                    continue;
+                }
 
                 if (!existing) {
                     this.logger.log(`✅ LAUNCHING BOT: ${event.summary} (${event.meet_link})`);

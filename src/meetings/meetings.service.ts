@@ -29,10 +29,41 @@ export class MeetingsService {
         });
     }
 
-    // --- 2. CREATE MEETING (Updated for Robustness) ---
+    // --- 2. CREATE MEETING (Updated for Robustness and Duplicate Prevention) ---
     async createMeeting(userId: string, meetingUrl: string, userName?: string, googleEventId?: string, startTime?: Date, endTime?: Date): Promise<ApiResponse<any>> {
-        this.logger.log(`Creating meeting for user ${userId} with URL ${meetingUrl}`);
+        this.logger.log(`Creating meeting for user ${userId} with URL ${meetingUrl}, googleEventId: ${googleEventId}`);
+
         try {
+            // Pre-check for existing meetings to prevent duplicates
+            if (googleEventId) {
+                const { data: existingByEvent } = await this.supabase
+                    .from('meetings')
+                    .select('id, status')
+                    .eq('user_id', userId)
+                    .eq('google_event_id', googleEventId)
+                    .maybeSingle();
+
+                if (existingByEvent) {
+                    this.logger.warn(`⚠️ Meeting already exists for google_event_id ${googleEventId}, user ${userId}. Skipping creation.`);
+                    return new ApiResponse(HttpStatus.OK, 'Meeting already exists', existingByEvent);
+                }
+            }
+
+            // Additional check by meeting URL for recent meetings (fallback)
+            const oneDayAgo = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+            const { data: existingByUrl } = await this.supabase
+                .from('meetings')
+                .select('id, status')
+                .eq('user_id', userId)
+                .eq('meeting_url', meetingUrl)
+                .gte('created_at', oneDayAgo)
+                .maybeSingle();
+
+            if (existingByUrl) {
+                this.logger.warn(`⚠️ Meeting already exists for URL ${meetingUrl}, user ${userId} (within 24hrs). Skipping creation.`);
+                return new ApiResponse(HttpStatus.OK, 'Meeting already exists', existingByUrl);
+            }
+
             let botName = 'Momentum Assistant';
             if (userName) botName = `${userName}'s Momentum Assistant`;
 
@@ -78,9 +109,26 @@ export class MeetingsService {
                 .single();
 
             if (error) {
+                // Handle duplicate key constraint violation gracefully
+                if (error.code === '23505') { // PostgreSQL unique violation
+                    this.logger.warn(`⚠️ Duplicate meeting detected during insert. This is expected in race conditions.`);
+
+                    // Return existing meeting instead of failing
+                    const { data: existing } = await this.supabase
+                        .from('meetings')
+                        .select('*')
+                        .eq('user_id', userId)
+                        .eq('google_event_id', googleEventId || '')
+                        .single();
+
+                    return new ApiResponse(HttpStatus.OK, 'Meeting already exists (race condition handled)', existing);
+                }
+
                 this.logger.error(`❌ DB Insert Failed: ${error.message} (Code: ${error.code})`);
                 throw new Error(`Database Error: ${error.message}`);
             }
+
+            this.logger.log(`✅ Meeting created successfully: ${data.id}`);
             return new ApiResponse(HttpStatus.CREATED, MESSAGES.MEETING_CREATED, data);
         } catch (err) {
             this.logger.error(`Create Meeting Failed: ${err.message}`);
