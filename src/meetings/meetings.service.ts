@@ -164,11 +164,69 @@ export class MeetingsService {
         await this.supabase.from('meetings').update({ status, updated_at: new Date() }).eq('bot_id', botId);
     }
 
-    async findRelevantMeeting(userId: string, query: string): Promise<any | null> {
-        const { data: meetings, error } = await this.supabase.rpc('search_meetings_robust', { p_user_id: userId, p_query: query });
-        if (error || !meetings || meetings.length === 0) return null;
-        const meetingDetails = await this.getMeetingById(userId, meetings[0].id);
-        return meetingDetails.data;
+   async findRelevantMeeting(userId: string, query: string): Promise<any | null> {
+        this.logger.log(`Performing robust search for: "${query}"`);
+
+        // 1. Search the Database (Your SQL function handles the heavy lifting)
+        const { data: meetings, error } = await this.supabase
+            .rpc('search_meetings_robust', { p_user_id: userId, p_query: query });
+
+        if (error || !meetings || meetings.length === 0) {
+            if (error) this.logger.error(`Search failed: ${error.message}`);
+            return null;
+        }
+
+        // 2. Fetch the SINGLE best match (Highest Rank)
+        const bestMatchId = meetings[0].id;
+        this.logger.log(`Found best match: ${bestMatchId}. Fetching full details...`);
+        
+        const result = await this.getMeetingById(userId, bestMatchId);
+        const meeting = result.data;
+
+        if (!meeting) return null;
+
+        // 3. Construct "Rich Context" from ALL columns
+        // This ensures the AI sees Action Items, Participants, Decisions, etc.
+        // regardless of what the Prompt template expects.
+
+        const participants = meeting.participants?.names?.join(', ') || 'Unknown';
+        const count = meeting.participants?.count || 0;
+        
+        // Handle Action Items (might be strings or objects depending on your data version)
+        const actionItems = meeting.analytics?.action_items?.map((item: any) => 
+            typeof item === 'string' ? `- ${item}` : `- ${item.task} (Owner: ${item.owner})`
+        ).join('\n') || 'None';
+
+        const keyDecisions = meeting.analytics?.key_decisions?.length 
+            ? `- ${meeting.analytics.key_decisions.join('\n- ')}` 
+            : 'None';
+
+        // 4. Create a Master Summary Block
+        const richSummary = `
+        [MEETING METADATA]
+        Title: ${meeting.meeting_title || 'Untitled Meeting'}
+        Date: ${meeting.created_at}
+        Status: ${meeting.status}
+        Host: ${meeting.host_name || 'Unknown'}
+        Duration: ${meeting.meeting_duration || 'Unknown'}
+        Participants (${count}): ${participants}
+
+        [KEY DECISIONS]
+        ${keyDecisions}
+
+        [ACTION ITEMS & TASKS]
+        ${actionItems}
+
+        [EXECUTIVE SUMMARY]
+        ${meeting.analytics?.summary || 'No summary text available.'}
+        `;
+
+        // 5. Inject this Rich Context into the object
+        // The AiService looks at 'analytics.summary', so we put the full data there.
+        if (!meeting.analytics) meeting.analytics = {};
+        meeting.analytics.summary = richSummary;
+
+        return meeting;
     }
 
     async getMeetingByBotId(botId: string) {

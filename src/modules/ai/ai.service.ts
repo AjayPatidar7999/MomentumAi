@@ -32,36 +32,52 @@ export class AiService {
         this.openai = new OpenAI({ apiKey: apiKey || 'dummy-key' });
     }
 
-    async handleStatefulChat(userId: string, question: string, sessionId?: string, context: { meetingId?: string; searchQuery?: string } = {}) {
+   async handleStatefulChat(userId: string, question: string, sessionId?: string, context: { meetingId?: string; searchQuery?: string } = {}) {
         let history: any[] = [];
         let currentSessionId = sessionId;
         let meetingContext: any = null;
 
+        // 1. Load Session History
         if (sessionId) {
             const { data: session } = await this.supabase.from('chat_sessions').select('history, meeting_id').eq('id', sessionId).eq('user_id', userId).single();
             if (session) {
                 history = session.history || [];
-                if (session.meeting_id) context.meetingId = session.meeting_id;
+                
+                // --- FIX 1: Prevent "Sticky Sessions" ---
+                // Only lock to the old meeting ID if we are NOT trying to perform a new search.
+                // If a searchQuery exists, we ignore the old ID to allow finding new relevant meetings.
+                if (session.meeting_id && !context.searchQuery) {
+                    context.meetingId = session.meeting_id;
+                }
             }
         }
 
+        // 2. Fetch Context (Specific Meeting OR New Search)
         if (context.meetingId) {
             const meetingResponse = await this.meetingsService.getMeetingById(userId, context.meetingId);
             meetingContext = meetingResponse.data;
         } else if (context.searchQuery) {
+            // This now runs even if a session ID exists, thanks to Fix 1
             meetingContext = await this.meetingsService.findRelevantMeeting(userId, context.searchQuery);
         }
 
-        if (!meetingContext) return { answer: "I couldn't find a relevant meeting for that topic.", sessionId: currentSessionId };
+        // 3. Professional Fallback if no data found
+        if (!meetingContext) {
+            return { 
+                answer: "I've searched your past meetings, but I couldn't find any discussions related to that topic. Is there a specific project or person you'd like me to check?", 
+                sessionId: currentSessionId 
+            };
+        }
         
         const rawTranscript = meetingContext.transcript.raw || meetingContext.transcript.text;
         const formattedTranscript = this.formatTranscript(rawTranscript);
-        const meetingSummary = meetingContext.analytics?.summary || meetingContext.summary;
+        // Added safety check for analytics/summary
+        const meetingSummary = meetingContext.analytics?.summary || meetingContext.summary || "No summary available";
         
         const promptTemplate = context.searchQuery ? PROMPTS.SEARCH : PROMPTS.CHAT;
         const systemPrompt = promptTemplate
             .replace('{transcript}', formattedTranscript.substring(0, 25000))
-            .replace('{meetingSummary}', meetingSummary || 'this meeting');
+            .replace('{meetingSummary}', meetingSummary);
 
         const messages: any[] = [ { role: 'system', content: systemPrompt }, ...history, { role: 'user', content: question }];
         
@@ -70,10 +86,20 @@ export class AiService {
             const answer = completion.choices[0].message.content || "No answer generated.";
             const newHistory = [...history, { role: 'user', content: question }, { role: 'assistant', content: answer }];
 
+            // 4. Save Session Logic
             if (currentSessionId) {
                 await this.supabase.from('chat_sessions').update({ history: newHistory, expires_at: new Date(Date.now() + 3600 * 1000) }).eq('id', currentSessionId);
             } else {
-                const { data: newSession, error } = await this.supabase.from('chat_sessions').insert({ user_id: userId, meeting_id: meetingContext.id, history: newHistory }).select('id').single();
+                // --- FIX 2: Prevent Database Crash (UUID Error) ---
+                // If the ID is our fake 'multi-search-result', save NULL instead.
+                const meetingIdToSave = (meetingContext.id === 'multi-search-result') ? null : meetingContext.id;
+
+                const { data: newSession, error } = await this.supabase.from('chat_sessions').insert({ 
+                    user_id: userId, 
+                    meeting_id: meetingIdToSave, // Safe ID
+                    history: newHistory 
+                }).select('id').single();
+
                 if (error || !newSession) throw new Error(`Failed to create chat session: ${error?.message}`);
                 currentSessionId = newSession.id;
             }
@@ -84,7 +110,6 @@ export class AiService {
             return { answer: "The AI service is currently unavailable.", sessionId: currentSessionId };
         }
     }
-
     async analyzeTranscript(transcript: string | any): Promise<MeetingAnalysis> {
         const text = this.formatTranscript(transcript);
         if (!text || text.length < 50) return this.getEmptyAnalysis();
