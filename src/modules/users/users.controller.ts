@@ -37,6 +37,22 @@ export class UsersController {
         return this.usersService.getOAuthLoginUrl('github', query.redirectTo);
     }
 
+    @Post('auth/google-calendar-consent')
+    @ApiBearerAuth()
+    @UseGuards(SupabaseAuthGuard)
+    @ApiOperation({ summary: 'Retrigger Google Calendar permissions consent' })
+    async retriggerGoogleCalendarAccess(@Body('redirectTo') redirectTo?: string): Promise<ApiResponse<any>> {
+        try {
+            const result = await this.usersService.getOAuthLoginUrl('google', redirectTo);
+            return new ApiResponse(HttpStatus.OK, 'Google Calendar consent URL generated. User needs to complete authorization.', {
+                url: result.data.url,
+                message: 'Redirect user to this URL to grant/regrant calendar permissions'
+            });
+        } catch (error) {
+            return new ApiResponse(HttpStatus.BAD_REQUEST, 'Failed to generate consent URL', { error: error.message });
+        }
+    }
+
     @Post('sync-google-token')
     @ApiBearerAuth()
     @UseGuards(SupabaseAuthGuard)
@@ -62,7 +78,26 @@ export class UsersController {
     @ApiOperation({ summary: 'Fetch events directly from Google API' })
     async getCalendarEvents(@Req() req: any): Promise<ApiResponse<any>> {
         const userId = req.user.sub || req.user.id;
-        return this.usersService.fetchCalendarEvents(userId);
+        try {
+            return await this.usersService.fetchCalendarEvents(userId);
+        } catch (error) {
+            if (error.message.includes('Google Calendar not connected') ||
+                error.message.includes('Token missing')) {
+                return new ApiResponse(HttpStatus.UNAUTHORIZED, error.message, {
+                    suggestion: 'Click on sync calendar button'
+                });
+            }
+
+            if (error.message.includes('Google Token Invalid') ||
+                error.message.includes('Google Token Expired') ||
+                error.message.includes('Google Token Refresh Failed')) {
+                return new ApiResponse(HttpStatus.UNAUTHORIZED, error.message, {
+                    suggestion: 'Click on sync calendor button'
+                });
+            }
+
+            throw error;
+        }
     }
 
     @Post()

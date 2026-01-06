@@ -30,13 +30,44 @@ export class RecallService {
                             }
                         }
                     },
-                    
+
                 }
             });
             return response.data;
         } catch (error) {
             this.logger.error(`Failed to create bot: ${error.message}`, error.response?.data);
-            throw error;
+
+            // Check for various credit/billing related errors
+            const errorMessage = error.response?.data?.message || error.response?.data?.detail || error.message || '';
+            const errorCode = error.response?.status;
+
+            if (errorCode === 402 || // Payment required
+                errorCode === 403 || // Forbidden (could be quota)
+                errorCode === 429 || // Too many requests (rate limit)
+                errorMessage.toLowerCase().includes('credit') ||
+                errorMessage.toLowerCase().includes('billing') ||
+                errorMessage.toLowerCase().includes('quota') ||
+                errorMessage.toLowerCase().includes('limit') ||
+                errorMessage.toLowerCase().includes('usage') ||
+                errorMessage.toLowerCase().includes('insufficient') ||
+                errorMessage.toLowerCase().includes('exhausted')) {
+
+                const creditsError = new Error(`Recall API Error: ${errorMessage || 'Credits or quota exhausted'}`);
+                creditsError.name = 'CREDITS_EXHAUSTED';
+                throw creditsError;
+            }
+
+            // For network/connection errors
+            if (!error.response) {
+                const networkError = new Error('Unable to connect to Recall service');
+                networkError.name = 'NETWORK_ERROR';
+                throw networkError;
+            }
+
+            // For other API errors, preserve original error but make it more descriptive
+            const apiError = new Error(`Recall API Error: ${errorMessage || error.message}`);
+            apiError.name = 'RECALL_API_ERROR';
+            throw apiError;
         }
     }
 
@@ -72,34 +103,34 @@ export class RecallService {
         }
     }
 
-async getTranscriptFromId(transcriptId: string) {
-    try {
-        // 1. Get the download URL from Recall
-        const response = await this.axiosClient.get(`/transcript/${transcriptId}/`);
-        const downloadUrl = response.data.data?.download_url || response.data.download_url;
-        
-        if (!downloadUrl) throw new Error('Download URL not found in Recall response');
+    async getTranscriptFromId(transcriptId: string) {
+        try {
+            // 1. Get the download URL from Recall
+            const response = await this.axiosClient.get(`/transcript/${transcriptId}/`);
+            const downloadUrl = response.data.data?.download_url || response.data.download_url;
 
-        // 2.Download with 3 Retries
-        let attempts = 0;
-        const maxAttempts = 3;
+            if (!downloadUrl) throw new Error('Download URL not found in Recall response');
 
-        while (attempts < maxAttempts) {
-            try {
-                this.logger.log(`📥 Downloading transcript (Attempt ${attempts + 1})...`);
-                const transcriptResponse = await axios.get(downloadUrl, { timeout: 10000 });
-                return transcriptResponse.data;
-            } catch (err) {
-                attempts++;
-                if (attempts >= maxAttempts) throw err; // Final fail
-                this.logger.warn(`⚠️ Network glitch, retrying in 2s...`);
-                await new Promise(res => setTimeout(res, 2000));
+            // 2.Download with 3 Retries
+            let attempts = 0;
+            const maxAttempts = 3;
+
+            while (attempts < maxAttempts) {
+                try {
+                    this.logger.log(`📥 Downloading transcript (Attempt ${attempts + 1})...`);
+                    const transcriptResponse = await axios.get(downloadUrl, { timeout: 10000 });
+                    return transcriptResponse.data;
+                } catch (err) {
+                    attempts++;
+                    if (attempts >= maxAttempts) throw err; // Final fail
+                    this.logger.warn(`⚠️ Network glitch, retrying in 2s...`);
+                    await new Promise(res => setTimeout(res, 2000));
+                }
             }
+        } catch (error) {
+            const errorDetail = error.response?.data ? JSON.stringify(error.response.data) : error.message;
+            this.logger.error(`❌ RecallService Failure: ${errorDetail}`);
+            throw new Error(errorDetail);
         }
-    } catch (error) {
-        const errorDetail = error.response?.data ? JSON.stringify(error.response.data) : error.message;
-        this.logger.error(`❌ RecallService Failure: ${errorDetail}`);
-        throw new Error(errorDetail);
     }
-}
 }

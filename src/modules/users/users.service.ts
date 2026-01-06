@@ -148,7 +148,7 @@ export class UsersService {
             .single();
 
         if (!user?.google_access_token) {
-            throw new Error('Google Calendar not connected (Token missing). Please login again.');
+            throw new Error('Google Calendar not connected. Sync Google Calendar first.');
         }
 
         let currentToken: string;
@@ -160,12 +160,16 @@ export class UsersService {
         }
 
         try {
-            // B. Try to call Google API
+            // B. Try to call Google API - Only fetch events for next 24 hours
+            const now = new Date();
+            const next24Hours = new Date(now.getTime() + 24 * 60 * 60 * 1000);
+
             const response = await axios.get('https://www.googleapis.com/calendar/v3/calendars/primary/events', {
                 headers: { Authorization: `Bearer ${currentToken}` },
                 params: {
-                    timeMin: new Date().toISOString(),
-                    maxResults: 15,
+                    timeMin: now.toISOString(),
+                    timeMax: next24Hours.toISOString(),  // Limit to next 24 hours
+                    maxResults: 50,  // Increased since we're limiting time window
                     singleEvents: true,
                     orderBy: 'startTime',
                 },

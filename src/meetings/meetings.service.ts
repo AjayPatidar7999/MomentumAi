@@ -34,22 +34,23 @@ export class MeetingsService {
         this.logger.log(`Creating meeting for user ${userId} with URL ${meetingUrl}, googleEventId: ${googleEventId}`);
 
         try {
-            // Pre-check for existing meetings to prevent duplicates
+            // Pre-check for existing meetings to prevent duplicates (only for active meetings)
             if (googleEventId) {
                 const { data: existingByEvent } = await this.supabase
                     .from('meetings')
                     .select('id, status')
                     .eq('user_id', userId)
                     .eq('google_event_id', googleEventId)
+                    .not('status', 'eq', 'completed')  // Allow reuse if previous meeting is completed
                     .maybeSingle();
 
                 if (existingByEvent) {
-                    this.logger.warn(`⚠️ Meeting already exists for google_event_id ${googleEventId}, user ${userId}. Skipping creation.`);
-                    return new ApiResponse(HttpStatus.OK, 'Meeting already exists', existingByEvent);
+                    this.logger.warn(`⚠️ Active meeting already exists for google_event_id ${googleEventId}, user ${userId}. Skipping creation.`);
+                    return new ApiResponse(HttpStatus.OK, 'Active meeting already exists', existingByEvent);
                 }
             }
 
-            // Additional check by meeting URL for recent meetings (fallback)
+            // Additional check by meeting URL for active meetings only (allow reuse after completion)
             const oneDayAgo = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
             const { data: existingByUrl } = await this.supabase
                 .from('meetings')
@@ -57,11 +58,12 @@ export class MeetingsService {
                 .eq('user_id', userId)
                 .eq('meeting_url', meetingUrl)
                 .gte('created_at', oneDayAgo)
+                .not('status', 'eq', 'completed')  // Allow reuse if previous meeting is completed
                 .maybeSingle();
 
             if (existingByUrl) {
-                this.logger.warn(`⚠️ Meeting already exists for URL ${meetingUrl}, user ${userId} (within 24hrs). Skipping creation.`);
-                return new ApiResponse(HttpStatus.OK, 'Meeting already exists', existingByUrl);
+                this.logger.warn(`⚠️ Active meeting already exists for URL ${meetingUrl}, user ${userId}. Skipping creation.`);
+                return new ApiResponse(HttpStatus.OK, 'Active meeting already exists', existingByUrl);
             }
 
             let botName = 'Momentum Assistant';
@@ -83,8 +85,38 @@ export class MeetingsService {
                 }
             }
 
-            const bot = await this.recallService.createBot(meetingUrl, botName);
-            this.logger.log(`Bot created in Recall: ${bot.id}`);
+            let bot;
+            try {
+                bot = await this.recallService.createBot(meetingUrl, botName);
+                this.logger.log(`Bot created in Recall: ${bot.id}`);
+            } catch (recallError) {
+                // Handle Recall-specific errors gracefully
+                if (recallError.name === 'CREDITS_EXHAUSTED') {
+                    this.logger.error(`❌ Recall credits exhausted for user ${userId}: ${recallError.message}`);
+                    return new ApiResponse(
+                        HttpStatus.PAYMENT_REQUIRED,
+                        'Unable to create meeting bot: Account credits exhausted. Please contact support to add more credits.',
+                        { error: 'CREDITS_EXHAUSTED', details: recallError.message }
+                    );
+                }
+
+                if (recallError.name === 'NETWORK_ERROR') {
+                    this.logger.error(`❌ Network error connecting to Recall for user ${userId}`);
+                    return new ApiResponse(
+                        HttpStatus.SERVICE_UNAVAILABLE,
+                        'Meeting bot service temporarily unavailable due to network issues. Please try again in a few minutes.',
+                        { error: 'NETWORK_ERROR' }
+                    );
+                }
+
+                // Handle other Recall API errors
+                this.logger.error(`❌ Recall bot creation failed for user ${userId}: ${recallError.message}`);
+                return new ApiResponse(
+                    HttpStatus.BAD_REQUEST,
+                    `Meeting bot creation failed: ${recallError.message}`,
+                    { error: 'RECALL_API_ERROR', details: recallError.message }
+                );
+            }
 
             const insertData: any = {
                 user_id: userId,
@@ -102,6 +134,7 @@ export class MeetingsService {
             if (startTime) insertData.start_time = startTime;
             if (endTime) insertData.end_time = endTime;
 
+            // Try insert first, handle constraint violation for active meetings
             const { data, error } = await this.supabase
                 .from('meetings')
                 .insert(insertData)
@@ -111,17 +144,24 @@ export class MeetingsService {
             if (error) {
                 // Handle duplicate key constraint violation gracefully
                 if (error.code === '23505') { // PostgreSQL unique violation
-                    this.logger.warn(`⚠️ Duplicate meeting detected during insert. This is expected in race conditions.`);
+                    this.logger.warn(`⚠️ Duplicate meeting detected during insert. Checking if existing meeting is active.`);
 
-                    // Return existing meeting instead of failing
+                    // Find the existing meeting to check its status
                     const { data: existing } = await this.supabase
                         .from('meetings')
                         .select('*')
                         .eq('user_id', userId)
                         .eq('google_event_id', googleEventId || '')
-                        .single();
+                        .not('status', 'eq', 'completed')
+                        .maybeSingle();
 
-                    return new ApiResponse(HttpStatus.OK, 'Meeting already exists (race condition handled)', existing);
+                    if (existing) {
+                        return new ApiResponse(HttpStatus.OK, 'Active meeting already exists', existing);
+                    } else {
+                        // This shouldn't happen if our pre-checks work correctly
+                        this.logger.error(`Unexpected constraint violation - no active meeting found`);
+                        throw new Error(`Unexpected duplicate constraint violation`);
+                    }
                 }
 
                 this.logger.error(`❌ DB Insert Failed: ${error.message} (Code: ${error.code})`);
