@@ -232,36 +232,93 @@ export class UsersService {
 
     async syncCalendarEvents(userId: string) {
         try {
-            //Fetch fresh events from Google
+            // Fetch fresh events from Google
             const response = await this.fetchCalendarEvents(userId);
             if (!response || !response.data) return;
             const events = response.data;
+            const nowIso = new Date().toISOString();
+            const next24HoursIso = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
 
-            if (events.length === 0) {
-                this.logger.log(`No upcoming events to sync for user ${userId}.`);
-                return;
+            if (events.length > 0) {
+                const googleEventIds = events.map((e: any) => e.id).filter(Boolean);
+
+                // Step 1: Fetch existing events for this user to determine which are already locked
+                const { data: existingEvents } = await this.supabase
+                    .from('calendar_events')
+                    .select('google_event_id, bot_launched_at')
+                    .eq('user_id', userId)
+                    .in('google_event_id', googleEventIds);
+
+                // Build a set of locked event IDs (bot already launched — DO NOT touch these)
+                const lockedEventIds = new Set(
+                    (existingEvents || [])
+                        .filter((e: any) => e.bot_launched_at !== null)
+                        .map((e: any) => e.google_event_id),
+                );
+
+                // Step 2: Insert only NEW events that don't exist yet (ignoreDuplicates skips conflicts)
+                const newEvents = events
+                    .filter((e: any) => !lockedEventIds.has(e.id))
+                    .map((e: any) => ({
+                        user_id: userId,
+                        google_event_id: e.id,
+                        summary: e.summary,
+                        start_time: e.startTime,
+                        end_time: e.endTime,
+                        meet_link: e.meetLink,
+                        status: e.status,
+                    }));
+
+                if (newEvents.length > 0) {
+                    const { error } = await this.supabase
+                        .from('calendar_events')
+                        .upsert(newEvents, {
+                            onConflict: 'user_id,google_event_id',
+                            ignoreDuplicates: false,
+                        });
+
+                    if (error) {
+                        this.logger.error(`Failed to sync calendar_events for user ${userId}: ${error.message}`);
+                        return;
+                    }
+                }
+
+                // Step 3: Update metadata only for locked events (preserve bot_launched_at)
+                for (const e of events.filter((ev: any) => lockedEventIds.has(ev.id))) {
+                    await this.supabase
+                        .from('calendar_events')
+                        .update({
+                            summary: e.summary,
+                            start_time: e.startTime,
+                            end_time: e.endTime,
+                            meet_link: e.meetLink,
+                        })
+                        .eq('user_id', userId)
+                        .eq('google_event_id', e.id);
+                }
+
+                this.logger.log(`✅ Synced ${events.length} events (${lockedEventIds.size} locked, ${newEvents.length} new/updated) for user ${userId}`);
+            } else {
+                this.logger.log(`No upcoming events to sync for user ${userId}. Clearing local cache window.`);
             }
 
-            //Prepare data for saving
-            const upsertData = events.map((e: any) => ({
-                user_id: userId,
-                google_event_id: e.id,
-                summary: e.summary,
-                start_time: e.startTime,
-                end_time: e.endTime,
-                meet_link: e.meetLink,
-                status: e.status,
-            }));
-
-            //Save to `calendar_events` table
-            const { error } = await this.supabase
+            // Cleanup stale events that are no longer in Google (only unlocked ones)
+            const syncedIds = events.map((event: any) => event.id).filter(Boolean);
+            let staleEventsQuery = this.supabase
                 .from('calendar_events')
-                .upsert(upsertData, { onConflict: 'user_id,google_event_id' });
+                .delete()
+                .eq('user_id', userId)
+                .gte('start_time', nowIso)
+                .lte('start_time', next24HoursIso)
+                .is('bot_launched_at', null);
 
-            if (error) {
-                this.logger.error(`Failed to sync calendar_events for user ${userId}: ${error.message}`);
-            } else {
-                this.logger.log(`✅ Synced ${events.length} events to local DB for user ${userId}`);
+            if (syncedIds.length > 0) {
+                staleEventsQuery = staleEventsQuery.not('google_event_id', 'in', `(${syncedIds.map((id: string) => `"${id}"`).join(',')})`);
+            }
+
+            const { error: cleanupError } = await staleEventsQuery;
+            if (cleanupError) {
+                this.logger.warn(`Failed to cleanup stale calendar events for user ${userId}: ${cleanupError.message}`);
             }
 
         } catch (error) {

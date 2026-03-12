@@ -1,4 +1,4 @@
-import { Injectable, Inject, Logger, forwardRef, NotFoundException, HttpStatus } from '@nestjs/common';
+import { Injectable, Inject, Logger, forwardRef, NotFoundException, HttpStatus, ConflictException } from '@nestjs/common';
 import { SupabaseClient } from '@supabase/supabase-js';
 import { RecallService } from '../recall/recall.service';
 import { GetMeetingsFilterDto } from './dto/get-meetings-filter.dto';
@@ -10,6 +10,7 @@ import { AiService } from '../modules/ai/ai.service';
 @Injectable()
 export class MeetingsService {
     private readonly logger = new Logger(MeetingsService.name);
+    private readonly activeMeetingStatuses = ['scheduled', 'joining', 'in_call', 'recording'];
 
     constructor(
         @Inject('SUPABASE_ADMIN_CLIENT') private readonly supabase: SupabaseClient,
@@ -29,48 +30,48 @@ export class MeetingsService {
         });
     }
 
-    // --- 2. CREATE MEETING (Updated for Robustness and Duplicate Prevention) ---
+    // --- 2. CREATE MEETING (Atomic Reservation Pattern — DB insert before Recall bot) ---
     async createMeeting(userId: string, meetingUrl: string, userName?: string, googleEventId?: string, startTime?: Date, endTime?: Date): Promise<ApiResponse<any>> {
         this.logger.log(`Creating meeting for user ${userId} with URL ${meetingUrl}, googleEventId: ${googleEventId}`);
 
         try {
-            // Pre-check for existing meetings to prevent duplicates (only for active meetings)
+            // Pre-check for existing active meetings to prevent duplicates
             if (googleEventId) {
                 const { data: existingByEvent } = await this.supabase
                     .from('meetings')
-                    .select('id, status')
+                    .select('id, status, bot_id')
                     .eq('user_id', userId)
                     .eq('google_event_id', googleEventId)
-                    .not('status', 'eq', 'completed')  // Allow reuse if previous meeting is completed
+                    .in('status', this.activeMeetingStatuses)
                     .maybeSingle();
 
                 if (existingByEvent) {
-                    this.logger.warn(`⚠️ Active meeting already exists for google_event_id ${googleEventId}, user ${userId}. Skipping creation.`);
-                    return new ApiResponse(HttpStatus.OK, 'Active meeting already exists', existingByEvent);
+                    this.logger.warn(`⚠️ Active bot already exists for google_event_id ${googleEventId}, user ${userId}.`);
+                    throw new ConflictException(`Bot already exists for scheduled meeting ${googleEventId}`);
                 }
             }
 
-            // Additional check by meeting URL for active meetings only (allow reuse after completion)
+            // Additional check by meeting URL for active meetings only
             const oneDayAgo = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
             const { data: existingByUrl } = await this.supabase
                 .from('meetings')
-                .select('id, status')
+                .select('id, status, bot_id')
                 .eq('user_id', userId)
                 .eq('meeting_url', meetingUrl)
                 .gte('created_at', oneDayAgo)
-                .not('status', 'eq', 'completed')  // Allow reuse if previous meeting is completed
+                .in('status', this.activeMeetingStatuses)
                 .maybeSingle();
 
             if (existingByUrl) {
-                this.logger.warn(`⚠️ Active meeting already exists for URL ${meetingUrl}, user ${userId}. Skipping creation.`);
-                return new ApiResponse(HttpStatus.OK, 'Active meeting already exists', existingByUrl);
+                this.logger.warn(`⚠️ Active bot already exists for URL ${meetingUrl}, user ${userId}.`);
+                throw new ConflictException(`Bot already exists for meeting URL ${meetingUrl}`);
             }
 
+            // Resolve bot display name
             let botName = 'Momentum Assistant';
-            if (userName) botName = `${userName}'s Momentum Assistant`;
-
-            // 1. Fetch User Profile for Bot Naming (Only if name not provided)
-            if (!userName) {
+            if (userName) {
+                botName = `${userName}'s Momentum Assistant`;
+            } else {
                 const { data: user } = await this.supabase
                     .from('users')
                     .select('display_name, email')
@@ -85,91 +86,114 @@ export class MeetingsService {
                 }
             }
 
-            let bot;
-            try {
-                bot = await this.recallService.createBot(meetingUrl, botName);
-                this.logger.log(`Bot created in Recall: ${bot.id}`);
-            } catch (recallError) {
-                // Handle Recall-specific errors gracefully
-                if (recallError.name === 'CREDITS_EXHAUSTED') {
-                    this.logger.error(`❌ Recall credits exhausted for user ${userId}: ${recallError.message}`);
-                    return new ApiResponse(
-                        HttpStatus.PAYMENT_REQUIRED,
-                        'Unable to create meeting bot: Account credits exhausted. Please contact support to add more credits.',
-                        { error: 'CREDITS_EXHAUSTED', details: recallError.message }
-                    );
-                }
-
-                if (recallError.name === 'NETWORK_ERROR') {
-                    this.logger.error(`❌ Network error connecting to Recall for user ${userId}`);
-                    return new ApiResponse(
-                        HttpStatus.SERVICE_UNAVAILABLE,
-                        'Meeting bot service temporarily unavailable due to network issues. Please try again in a few minutes.',
-                        { error: 'NETWORK_ERROR' }
-                    );
-                }
-
-                // Handle other Recall API errors
-                this.logger.error(`❌ Recall bot creation failed for user ${userId}: ${recallError.message}`);
-                return new ApiResponse(
-                    HttpStatus.BAD_REQUEST,
-                    `Meeting bot creation failed: ${recallError.message}`,
-                    { error: 'RECALL_API_ERROR', details: recallError.message }
-                );
-            }
-
+            // STEP 1: Reserve the meeting slot in DB FIRST (atomic reservation)
+            // This prevents duplicate bots — only one insert succeeds due to unique constraint
             const insertData: any = {
                 user_id: userId,
                 meeting_url: meetingUrl,
-                bot_id: bot.id,
-                recall_id: bot.id,
-                status: 'scheduled',
+                bot_id: null,       // Will be set after Recall bot creation
+                recall_id: null,    // Will be set after Recall bot creation
+                status: 'pending',  // Pending until bot is actually created
                 summary: null,
                 roi_score: 0,
                 key_decisions: [],
-                action_items: []
+                action_items: [],
             };
 
             if (googleEventId) insertData.google_event_id = googleEventId;
             if (startTime) insertData.start_time = startTime;
             if (endTime) insertData.end_time = endTime;
 
-            // Try insert first, handle constraint violation for active meetings
-            const { data, error } = await this.supabase
+            const { data: reservedMeeting, error: insertError } = await this.supabase
                 .from('meetings')
                 .insert(insertData)
-                .select()
+                .select('id')
                 .single();
 
-            if (error) {
-                // Handle duplicate key constraint violation gracefully
-                if (error.code === '23505') { // PostgreSQL unique violation
-                    this.logger.warn(`⚠️ Duplicate meeting detected during insert. Checking if existing meeting is active.`);
+            if (insertError) {
+                // Handle duplicate key constraint violation (race condition safety net)
+                if (insertError.code === '23505') {
+                    this.logger.warn(`⚠️ Duplicate meeting detected during reservation insert.`);
 
-                    // Find the existing meeting to check its status
                     const { data: existing } = await this.supabase
                         .from('meetings')
-                        .select('*')
+                        .select('id, status, bot_id')
                         .eq('user_id', userId)
-                        .eq('google_event_id', googleEventId || '')
-                        .not('status', 'eq', 'completed')
+                        .in('status', [...this.activeMeetingStatuses, 'pending'])
+                        .eq(googleEventId ? 'google_event_id' : 'meeting_url', googleEventId || meetingUrl)
                         .maybeSingle();
 
                     if (existing) {
-                        return new ApiResponse(HttpStatus.OK, 'Active meeting already exists', existing);
-                    } else {
-                        // This shouldn't happen if our pre-checks work correctly
-                        this.logger.error(`Unexpected constraint violation - no active meeting found`);
-                        throw new Error(`Unexpected duplicate constraint violation`);
+                        throw new ConflictException(
+                            googleEventId
+                                ? `Bot already exists for scheduled meeting ${googleEventId}`
+                                : `Bot already exists for meeting URL ${meetingUrl}`,
+                        );
                     }
+
+                    this.logger.error(`Unexpected constraint violation - no active meeting found`);
+                    throw new Error(`Unexpected duplicate constraint violation`);
                 }
 
-                this.logger.error(`❌ DB Insert Failed: ${error.message} (Code: ${error.code})`);
-                throw new Error(`Database Error: ${error.message}`);
+                this.logger.error(`❌ DB Reservation Failed: ${insertError.message} (Code: ${insertError.code})`);
+                throw new Error(`Database Error: ${insertError.message}`);
             }
 
-            this.logger.log(`✅ Meeting created successfully: ${data.id}`);
-            return new ApiResponse(HttpStatus.CREATED, MESSAGES.MEETING_CREATED, data);
+            const meetingId = reservedMeeting.id;
+            this.logger.log(`📌 Meeting reserved in DB: ${meetingId}. Creating Recall bot...`);
+
+            // STEP 2: Create bot in Recall (after DB reservation is secured)
+            let bot;
+            try {
+                bot = await this.recallService.createBot(meetingUrl, botName);
+                this.logger.log(`Bot created in Recall: ${bot.id}`);
+            } catch (recallError) {
+                // Recall failed — clean up the reserved meeting row
+                this.logger.error(`❌ Recall bot creation failed. Cleaning up reserved meeting ${meetingId}.`);
+                await this.supabase.from('meetings').delete().eq('id', meetingId);
+
+                if (recallError.name === 'CREDITS_EXHAUSTED') {
+                    return new ApiResponse(
+                        HttpStatus.PAYMENT_REQUIRED,
+                        'Unable to create meeting bot: Account credits exhausted. Please contact support to add more credits.',
+                        { error: 'CREDITS_EXHAUSTED', details: recallError.message },
+                    );
+                }
+
+                if (recallError.name === 'NETWORK_ERROR') {
+                    return new ApiResponse(
+                        HttpStatus.SERVICE_UNAVAILABLE,
+                        'Meeting bot service temporarily unavailable due to network issues. Please try again in a few minutes.',
+                        { error: 'NETWORK_ERROR' },
+                    );
+                }
+
+                return new ApiResponse(
+                    HttpStatus.BAD_REQUEST,
+                    `Meeting bot creation failed: ${recallError.message}`,
+                    { error: 'RECALL_API_ERROR', details: recallError.message },
+                );
+            }
+
+            // STEP 3: Update the reserved meeting with bot details and activate it
+            const { data: activatedMeeting, error: updateError } = await this.supabase
+                .from('meetings')
+                .update({
+                    bot_id: bot.id,
+                    recall_id: bot.id,
+                    status: 'scheduled',
+                })
+                .eq('id', meetingId)
+                .select()
+                .single();
+
+            if (updateError) {
+                this.logger.error(`❌ Failed to activate meeting ${meetingId}: ${updateError.message}`);
+                throw new Error(`Database Error: ${updateError.message}`);
+            }
+
+            this.logger.log(`✅ Meeting created successfully: ${activatedMeeting.id}`);
+            return new ApiResponse(HttpStatus.CREATED, MESSAGES.MEETING_CREATED, activatedMeeting);
         } catch (err) {
             this.logger.error(`Create Meeting Failed: ${err.message}`);
             throw err;

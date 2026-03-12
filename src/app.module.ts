@@ -25,7 +25,6 @@ import { SqsModule } from './common/sqs/sqs.module';
     MeetingsModule,
     TranscriptionModule,
     AiModule,
-    AiModule,
     JiraModule,
     SqsModule,
   ],

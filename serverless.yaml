@@ -13,6 +13,7 @@ provider:
     SUPABASE_SERVICE_ROLE_KEY: ${env:SUPABASE_SERVICE_ROLE_KEY}
     SUPABASE_JWT_SECRET: ${env:SUPABASE_JWT_SECRET}    
     SQS_QUEUE_URL: { Ref: TranscriptionQueue }
+    SQS_DLQ_URL: { Ref: TranscriptionDeadLetterQueue }
   iamRoleStatements:
     - Effect: Allow
       Action:
@@ -20,6 +21,7 @@ provider:
         - sqs:ReceiveMessage
       Resource:
         - Fn::GetAtt: [ TranscriptionQueue, Arn ]
+        - Fn::GetAtt: [ TranscriptionDeadLetterQueue, Arn ]
 
 plugins:
   - serverless-plugin-typescript
@@ -49,6 +51,33 @@ functions:
               - Arn
           batchSize: 1
 
+  schedulerSync:
+    handler: src/scheduler.handler
+    timeout: 300
+    events:
+      - schedule:
+          rate: rate(5 minutes)
+          input:
+            jobType: SYNC_CALENDARS
+
+  schedulerLaunch:
+    handler: src/scheduler.handler
+    timeout: 300
+    events:
+      - schedule:
+          rate: rate(1 minute)
+          input:
+            jobType: CHECK_UPCOMING_MEETINGS
+
+  schedulerCleanup:
+    handler: src/scheduler.handler
+    timeout: 300
+    events:
+      - schedule:
+          rate: cron(0 2 * * ? *)
+          input:
+            jobType: CLEANUP_PAST_EVENTS
+
 resources:
   Resources:
     TranscriptionQueue:
@@ -56,6 +85,18 @@ resources:
       Properties:
         QueueName: ${self:service}-${self:provider.stage}-transcription-queue
         VisibilityTimeout: 300
+        RedrivePolicy:
+          deadLetterTargetArn:
+            Fn::GetAtt:
+              - TranscriptionDeadLetterQueue
+              - Arn
+          maxReceiveCount: 3
+
+    TranscriptionDeadLetterQueue:
+      Type: AWS::SQS::Queue
+      Properties:
+        QueueName: ${self:service}-${self:provider.stage}-transcription-dlq
+        MessageRetentionPeriod: 1209600
 
 custom:
   serverlessPluginTypescript:
